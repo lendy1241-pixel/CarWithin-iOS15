@@ -81,6 +81,8 @@ enum Zeeho62Legacy {
             private var lastFrame = -Double.infinity
             private var lastKeyframe = -Double.infinity
             private var lastCodecFailure = -Double.infinity
+            private var needsEncoderKeyframe = false
+            private var consecutiveEmptyDecodes = 0
             private var nextHeartbeat = 0.0
             private var counter: UInt32 = 0
             private var lastReply: Double?
@@ -104,6 +106,23 @@ enum Zeeho62Legacy {
                         try connection.start()
                         guard active else { return }
                         report("仪表已连接，等待 CarPlay 画面…")
+                        // Pre-warm H.264 encoder off the decode queue so cold-start VideoToolbox
+                        // initialization does not stall incoming CarPlay frame decoding.
+                        let dims = connection.outputDimensions
+                        if let prewarmed = try? H264Encoder(width: dims.width, height: dims.height,
+                                                            fps: ZeehoOutput.fps, bitrate: 2_500_000, output: { [weak self] result in
+                            guard let self else { return }
+                            self.lock.withLock { self.encoded = result }
+                        }) {
+                            queue.sync {
+                                if active, encoder == nil {
+                                    encoder = prewarmed
+                                    lastKeyframe = -.infinity
+                                } else {
+                                    prewarmed.invalidate()
+                                }
+                            }
+                        }
                         var first = true
                         var nextFrame = ProcessInfo.processInfo.systemUptime
                         while active {
@@ -155,10 +174,24 @@ enum Zeeho62Legacy {
             func cancel() { lock.withLock { cancelled = true }; connection.close() }
 
             func append(_ data: Data, keyframe: Bool) {
+                let hasParameterSet = (try? AnnexB.units(in: data))?.contains { VideoCodec.h264.parameterSet($0) != nil } ?? false
                 let (accepted, needsKeyframe) = lock.withLock {
                     guard !cancelled, acceptingFrames else { return (false, false) }
-                    if queued >= 6 {
-                        let request = !skipping
+                    if hasParameterSet {
+                        // CarPlay delivers H.264 SPS/PPS as a separate access unit (keyframe == false)
+                        // ahead of an IDR (e.g. avc1.640020 -> avc1.64001F). Never drop parameter sets
+                        // while skipping or under queue backlog, or the decoder stays on stale SPS/PPS.
+                        if keyframe { skipping = false }
+                        queued += 1
+                        return (true, false)
+                    }
+                    if queued >= 18 {
+                        if keyframe && queued < 30 {
+                            skipping = false
+                            queued += 1
+                            return (true, false)
+                        }
+                        let request = !skipping || keyframe
                         skipping = true
                         return (false, request)
                     }
@@ -201,8 +234,11 @@ enum Zeeho62Legacy {
                                 self.lock.withLock { self.decodeError = error }
                             })
                         waitingForIDR = false
+                        consecutiveEmptyDecodes = 0
+                        needsEncoderKeyframe = true
                     }
                     guard let decoder, !picture.isEmpty else { return }
+                    let hasVideoSlice = picture.contains { [1, 5].contains(Int(VideoCodec.h264.nalType($0) ?? 0)) }
                     try decoder.decode(AnnexB.lengthPrefixed(picture),
                         presentationTimeMicroseconds: Int64(ProcessInfo.processInfo.systemUptime * 1_000_000), isKeyframe: keyframe)
                     decoder.waitForFrames()
@@ -211,12 +247,23 @@ enum Zeeho62Legacy {
                         return (decoded, decodeError)
                     }
                     if let error { throw error }
-                    if let image { latest = image; fresh = true }
+                    if let image {
+                        consecutiveEmptyDecodes = 0
+                        latest = image
+                        fresh = true
+                    } else if hasVideoSlice {
+                        consecutiveEmptyDecodes += 1
+                        if keyframe || consecutiveEmptyDecodes >= 6 {
+                            consecutiveEmptyDecodes = 0
+                            throw TailingH264DecoderError.decode(-1)
+                        }
+                    }
                 } catch {
                     decoder?.invalidate()
                     decoder = nil
                     lock.withLock { decoded = nil; decodeError = nil }
                     waitingForIDR = true
+                    consecutiveEmptyDecodes = 0
                     logCodecFailure("解码", error)
                     requestKeyframe()
                 }
@@ -235,14 +282,17 @@ enum Zeeho62Legacy {
                     }
                     guard let encoder else { return nil }
                     try encoder.encode(try fittedImage(image), presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
-                                       forceKeyframe: forceKeyframe || lastKeyframe == -.infinity)
+                                       forceKeyframe: forceKeyframe || needsEncoderKeyframe || lastKeyframe == -.infinity)
                     encoder.complete()
                     let result = lock.withLock {
                         defer { encoded = nil }
                         return encoded
                     }
                     let frame = try result?.get()
-                    if frame?.isKeyframe == true { lastKeyframe = now }
+                    if frame?.isKeyframe == true {
+                        lastKeyframe = now
+                        needsEncoderKeyframe = false
+                    }
                     return frame
                 } catch H264EncoderError.frameDropped {
                     return nil

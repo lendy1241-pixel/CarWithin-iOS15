@@ -393,6 +393,9 @@ final class NativeReceiver {
     private static func containsRandomAccess(_ accessUnit: Data, codec: VideoCodec) -> Bool {
         (try? AnnexB.units(in: accessUnit))?.contains { codec.isRandomAccess($0) } ?? false
     }
+    private static func containsParameterSet(_ accessUnit: Data, codec: VideoCodec) -> Bool {
+        (try? AnnexB.units(in: accessUnit))?.contains { codec.parameterSet($0) != nil } ?? false
+    }
     private func stopOnQueue() {
         DispatchQueue.main.async { [weak self] in self?.discoveryService?.stop(); self?.discoveryService = nil }
         generation = UUID(); listener?.cancel(); listener = nil
@@ -517,13 +520,18 @@ final class NativeReceiver {
                     if configuration.carLifeEnabled { self.carLife.append(data, codec: codec) }
                     if configuration.carLinkRelayAddress != nil { self.carLink.append(data, codec: codec) }
                     guard self.localVideoEnabled else { return }
-                    if self.localSkipping {
-                        guard keyframe, self.localInFlight < self.maximumLocalInFlight / 2 else { return }
+                    let hasParameterSet = Self.containsParameterSet(data, codec: codec)
+                    if !hasParameterSet {
+                        if self.localSkipping {
+                            guard keyframe, self.localInFlight < self.maximumLocalInFlight / 2 else { return }
+                            self.localSkipping = false
+                        } else if self.localInFlight >= self.maximumLocalInFlight, !keyframe {
+                            self.localSkipping = true
+                            self.requestKeyFrameOnQueue(reason: CWL("本机显示积压"))
+                            return
+                        }
+                    } else if self.localSkipping, keyframe, self.localInFlight < self.maximumLocalInFlight / 2 {
                         self.localSkipping = false
-                    } else if self.localInFlight >= self.maximumLocalInFlight, !keyframe {
-                        self.localSkipping = true
-                        self.requestKeyFrameOnQueue(reason: CWL("本机显示积压"))
-                        return
                     }
                     self.localInFlight += 1
                     DispatchQueue.main.async { [weak self] in

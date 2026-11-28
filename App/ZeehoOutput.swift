@@ -100,6 +100,8 @@ final class ZeehoOutput {
         private var lastFrame = -Double.infinity
         private var lastKeyframe = -Double.infinity
         private var lastCodecFailure = -Double.infinity
+        private var needsEncoderKeyframe = false
+        private var consecutiveEmptyDecodes = 0
         private var nextHeartbeat = 0.0
         private var counter: UInt32 = 0
         private var loggedSource = false
@@ -224,10 +226,21 @@ final class ZeehoOutput {
                 appendRelay(data)
                 return
             }
+            let hasParameterSet = (try? AnnexB.units(in: data))?.contains { VideoCodec.h264.parameterSet($0) != nil } ?? false
             let (accepted, needsKeyframe) = lock.withLock {
                 guard !cancelled, acceptingFrames else { return (false, false) }
-                if queued >= 6 {
-                    let request = !skipping
+                if hasParameterSet {
+                    if keyframe { skipping = false }
+                    queued += 1
+                    return (true, false)
+                }
+                if queued >= 18 {
+                    if keyframe && queued < 30 {
+                        skipping = false
+                        queued += 1
+                        return (true, false)
+                    }
+                    let request = !skipping || keyframe
                     skipping = true
                     return (false, request)
                 }
@@ -358,8 +371,11 @@ final class ZeehoOutput {
                             self.lock.withLock { self.decodeError = error }
                         })
                     waitingForIDR = false
+                    consecutiveEmptyDecodes = 0
+                    needsEncoderKeyframe = true
                 }
                 guard let decoder, !picture.isEmpty else { return }
+                let hasVideoSlice = picture.contains { [1, 5].contains(Int(VideoCodec.h264.nalType($0) ?? 0)) }
                 try decoder.decode(AnnexB.lengthPrefixed(picture),
                     presentationTimeMicroseconds: Int64(ProcessInfo.processInfo.systemUptime * 1_000_000), isKeyframe: keyframe)
                 decoder.waitForFrames()
@@ -368,12 +384,23 @@ final class ZeehoOutput {
                     return (decoded, decodeError)
                 }
                 if let error { throw error }
-                if let image { latest = image; fresh = true }
+                if let image {
+                    consecutiveEmptyDecodes = 0
+                    latest = image
+                    fresh = true
+                } else if hasVideoSlice {
+                    consecutiveEmptyDecodes += 1
+                    if keyframe || consecutiveEmptyDecodes >= 6 {
+                        consecutiveEmptyDecodes = 0
+                        throw TailingH264DecoderError.decode(-1)
+                    }
+                }
             } catch {
                 decoder?.invalidate()
                 decoder = nil
                 lock.withLock { decoded = nil; decodeError = nil }
                 waitingForIDR = true
+                consecutiveEmptyDecodes = 0
                 logCodecFailure(CWL("解码"), error)
                 requestKeyframe()
             }
@@ -400,14 +427,17 @@ final class ZeehoOutput {
                 }
                 guard let encoder else { return nil }
                 try encoder.encode(try fittedImage(image, to: size), presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
-                                   forceKeyframe: forceKeyframe || lastKeyframe == -.infinity)
+                                   forceKeyframe: forceKeyframe || needsEncoderKeyframe || lastKeyframe == -.infinity)
                 encoder.complete()
                 let result = lock.withLock {
                     defer { encoded = nil }
                     return encoded
                 }
                 let frame = try result?.get()
-                if frame?.isKeyframe == true { lastKeyframe = now }
+                if frame?.isKeyframe == true {
+                    lastKeyframe = now
+                    needsEncoderKeyframe = false
+                }
                 return frame
             } catch H264EncoderError.frameDropped {
                 return nil

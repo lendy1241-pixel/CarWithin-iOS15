@@ -144,10 +144,12 @@ final class H264Surface: UIView {
             else { picture.append(unit) }
         }
         if changed || format == nil, let sets = parameters, sets.isComplete {
+            let hadFormat = format != nil
             let newFormat = try makeFormat(sets)
             display.stopRequestingMediaData(); requesting = false
             pending.removeAll(); pendingBytes = 0
             display.flush(); format = newFormat
+            if changed && hadFormat { awaitingKeyframe = true }
             onLog?(CWL("本机显示层使用 {1}", [String(describing: codec.displayName)]))
         }
         guard !picture.isEmpty else { return }
