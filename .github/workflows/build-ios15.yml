@@ -50,18 +50,19 @@ jobs:
           otool -l "$APP_BIN" | grep -A 4 LC_BUILD_VERSION
           otool -l "$APP_BIN" | grep -A 4 LC_BUILD_VERSION | grep -q "minos 15.0"
 
-      - name: Install ldid and package TrollStore IPA
+      - name: Package & ad-hoc sign TrollStore IPA (XML + DER entitlements)
         run: |
-          brew install ldid
           rm -rf build/ipa
           mkdir -p build/ipa/Payload
           cp -R build/ios15/Build/Products/Release-iphoneos/TDSCarKit.app build/ipa/Payload/TDSCarKit.app
           rm -rf build/ipa/Payload/TDSCarKit.app/_CodeSignature
           plutil -replace MinimumOSVersion -string "15.0" build/ipa/Payload/TDSCarKit.app/Info.plist
-          plutil -p build/ipa/Payload/TDSCarKit.app/Info.plist | grep -E "MinimumOSVersion|CFBundleShortVersionString|CFBundleIdentifier|UIFileSharingEnabled"
-          ldid -SApp/TrollStore.entitlements build/ipa/Payload/TDSCarKit.app/TDSCarKit
-          echo "=== Embedded Entitlements ==="
-          ldid -e build/ipa/Payload/TDSCarKit.app/TDSCarKit
+          echo "=== Info.plist checks ==="
+          plutil -p build/ipa/Payload/TDSCarKit.app/Info.plist | grep -E "MinimumOSVersion|CFBundleShortVersionString|CFBundleIdentifier|UIFileSharingEnabled|LSSupportsOpeningDocumentsInPlace"
+          codesign --force --sign - --entitlements App/TrollStore.entitlements --generate-entitlement-der --timestamp=none build/ipa/Payload/TDSCarKit.app
+          echo "=== Signature & Entitlements verification ==="
+          codesign -dvv build/ipa/Payload/TDSCarKit.app
+          codesign -d --entitlements :- build/ipa/Payload/TDSCarKit.app
           (cd build/ipa && zip -qr ../../CarWithin-1.0.6-iOS15-TrollStore.ipa Payload)
           shasum -a 256 CarWithin-1.0.6-iOS15-TrollStore.ipa > SHA256SUMS.txt
           ls -lh CarWithin-1.0.6-iOS15-TrollStore.ipa
