@@ -131,8 +131,18 @@ final class CarPlayMediaSession {
             guard let self, let connection, let cipher = self.eventCipher else { return }
             for request in try self.eventParser.append(cipher.receive(bytes)) {
                 if request.method.hasPrefix("RTSP/") || request.method.hasPrefix("HTTP/") {
-                    // Answer to one of our commands; only failures are worth a log line.
-                    if request.target != "200" { self.onLog?(CWL("iPhone 拒绝了事件命令（状态 {1}，CSeq {2}）", [String(describing: request.target), String(describing: request.headers["cseq"] ?? "?")])) }
+                    let cseqText = request.headers["cseq"] ?? "?"
+                    if request.target != "200" {
+                        self.onLog?(CWL("iPhone 拒绝了事件命令（状态 {1}，CSeq {2}）", [String(describing: request.target), String(describing: cseqText)]))
+                    } else if let n = Int(cseqText), n <= 8 {
+                        var extra = ""
+                        if !request.body.isEmpty,
+                           let dict = try? PropertyListSerialization.propertyList(from: request.body, format: nil) as? [String: Any] {
+                            let status = (dict["status"] as? NSNumber)?.intValue
+                            extra = " keys=\(dict.keys.sorted().joined(separator: ","))" + (status.map { " status=\($0)" } ?? "")
+                        }
+                        self.onLog?("事件命令回执 CSeq \(cseqText)：HTTP \(request.target)\(extra)")
+                    }
                     continue
                 }
                 try connection.send(cipher.encrypt(RTSPResponse().encoded(for: request)))
@@ -143,6 +153,18 @@ final class CarPlayMediaSession {
         flushNightMode()
     }
     var hasEventChannel: Bool { event != nil && eventCipher != nil }
+    var hasVideoStream: Bool { videoListener != nil || video != nil }
+    /// Releases main screen (resourceID=1) from Accessory (entity=2) to Controller (entity=1) via Untake (transferType=2).
+    @discardableResult
+    func releaseScreenToController() -> Bool {
+        let params: [String: Any] = ["resources": [["resourceID": 1, "transferType": 2]]]
+        return sendCommand(["type": "changeModes", "params": params], label: "释放屏幕控制权(Untake)")
+    }
+    /// Requests the iPhone (Controller) to present CarPlay UI on the main display.
+    @discardableResult
+    func requestCarPlayUI() -> Bool {
+        sendCommand(["type": "requestUI"], label: "请求显示 CarPlay 界面(requestUI)")
+    }
     /// Full multitouch state: every slot is reported each time; missing slots report up.
     func touch(_ contacts: [CarPlayInfo.TouchContact]) {
         _ = sendHID(CarPlayInfo.HID.touch, CarPlayInfo.touchReport(contacts), label: CWL("触控"))

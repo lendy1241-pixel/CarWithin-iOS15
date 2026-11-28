@@ -427,6 +427,7 @@ final class NativeReceiver {
         var cipher: ControlCipher?
         var media: CarPlayMediaSession?
         var peerAddress = ""
+        var requestedScreenTransfer = false
         init(credentials: AirPlayCredentials?) {
             if let credentials {
                 setup = PairSetup(identifier: credentials.identifier, signingKey: credentials.signingKey) {
@@ -588,12 +589,29 @@ final class NativeReceiver {
                     }
                 }
                 if type == "modesChanged", let params = command["params"] as? [String: Any] {
+                    var accessoryOwnsScreen = false
                     for resource in params["resources"] as? [[String: Any]] ?? [] {
                         let fields = ["resourceID", "entity", "permanentEntity"].compactMap { key -> String? in
                             guard let value = resource[key] as? NSNumber else { return nil }
                             return "\(key)=\(value)"
                         }
+                        if (resource["resourceID"] as? NSNumber)?.intValue == 1,
+                           (resource["entity"] as? NSNumber)?.intValue == 2 {
+                            accessoryOwnsScreen = true
+                        }
                         log(CWL("CarPlay 资源：{1}", [String(describing: fields.joined(separator: ", "))]))
+                    }
+                    if accessoryOwnsScreen, let media = state.media, !media.hasVideoStream, !state.requestedScreenTransfer {
+                        state.requestedScreenTransfer = true
+                        let untakeSent = media.releaseScreenToController()
+                        let uiSent = media.requestCarPlayUI()
+                        log("检测到车机占用屏幕(entity=2)，已发送 Untake(\(untakeSent)) + requestUI(\(uiSent)) 触发 iOS 输出画面")
+                        let run = generation
+                        queue.asyncAfter(deadline: .now() + 2.0) { [weak self, weak media] in
+                            guard let self, self.generation == run, let media, !media.hasVideoStream else { return }
+                            let retryUI = media.requestCarPlayUI()
+                            self.log("2秒后仍未收到视频流 SETUP，再次发送 requestUI(\(retryUI))")
+                        }
                     }
                 }
 
