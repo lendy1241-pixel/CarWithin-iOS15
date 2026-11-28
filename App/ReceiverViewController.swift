@@ -1641,6 +1641,30 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if importing { saveIdentityImportResult("failure: \(error.localizedDescription)") }
         }
     }
+    private func autoJoinPresetWiFi(ssid: String, password: String) {
+        let hotspot = password.isEmpty
+            ? NEHotspotConfiguration(ssid: ssid)
+            : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+        hotspot.joinOnce = false
+        log("当前未连 Wi-Fi，尝试自动加入预设网络：\(ssid)")
+        NEHotspotConfigurationManager.shared.apply(hotspot) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error = error as NSError? {
+                    if error.domain == NEHotspotConfigurationErrorDomain &&
+                        error.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        self.log("已连接到预设 Wi-Fi：\(ssid)")
+                        self.refreshNetworkAddresses()
+                    } else {
+                        self.log("自动加入 Wi-Fi 失败（\(ssid)）：\(error.localizedDescription)")
+                    }
+                } else {
+                    self.log("已请求系统连接预设 Wi-Fi：\(ssid)，等待获取局域网地址…")
+                    self.refreshNetworkAddresses()
+                }
+            }
+        }
+    }
     private func saveIdentityImportResult(_ result: String) {
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let value = "\(ISO8601DateFormatter().string(from: Date()))\n\(result)\n"
@@ -1713,11 +1737,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if modeControl.selectedSegmentIndex == 1 {
             guard let identity else { return }
             guard let address = localCarPlayAddress else {
+                if let targetSSID = ssidField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !targetSSID.isEmpty {
+                    autoJoinPresetWiFi(ssid: targetSSID, password: password)
+                }
                 waitForLocalNetwork(waitingForVehicle: false)
                 return
             }
+            let needsLegacyAudioForVideo = !ProcessInfo.processInfo.isOperatingSystemAtLeast(
+                OperatingSystemVersion(majorVersion: 17, minorVersion: 0, patchVersion: 0))
+            let effectiveAudioEnabled = soundOutput != .phone || needsLegacyAudioForVideo
+            if needsLegacyAudioForVideo && soundOutput == .phone {
+                log("iOS 15/16 兼容：自动启用 CarPlay 音频通道以触发视频流")
+            }
             var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: address,
-                ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone,
+                ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: effectiveAudioEnabled,
                 videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
                 deviceID: ReceiverConfiguration.persistentDeviceID())
             if !restartingAutomatically { autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil }
@@ -1758,8 +1791,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard let identity else { return }
         let addresses = ReceiverConfiguration.localIPv4Addresses()
         if !addresses.contains(ipField.text ?? "") { ipField.text = browserAddress ?? addresses.first }
+        let needsLegacyAudioForVideo = !ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 17, minorVersion: 0, patchVersion: 0))
         var config = ReceiverConfiguration(name: nameField.text ?? "CarWithin", address: ipField.text ?? "",
-            ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone,
+            ssid: ssidField.text ?? "", password: password, wifiChannel: channel, audioEnabled: soundOutput != .phone || needsLegacyAudioForVideo,
             videoOutputPort: outputPort, secureVideoOutputPort: httpsPort,
             deviceID: ReceiverConfiguration.persistentDeviceID())
         configureDisplay(&config)
