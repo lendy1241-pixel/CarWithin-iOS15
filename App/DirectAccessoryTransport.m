@@ -1,6 +1,7 @@
 #import "DirectAccessoryTransport.h"
 #import <TargetConditionals.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 @interface DirectAccessoryTransport ()
 @property(nonatomic, strong) id client;
@@ -41,8 +42,18 @@ static BOOL HasMethod(id object, NSString *name, NSUInteger arguments) {
             !HasMethod(self.client, @"processIncomingData:forEndpointWithUUID:", 2) ||
             !HasMethod(self.client, @"destroyEndpointWithUUID:", 1) ||
             !HasMethod(self.client, @"destroyConnectionWithUUID:", 1)) {
+            unsigned int methodCount = 0;
+            Method *methods = class_copyMethodList(object_getClass(self.client), &methodCount);
+            NSMutableArray<NSString *> *hints = [NSMutableArray array];
+            for (unsigned int i = 0; i < methodCount; i++) {
+                NSString *selName = NSStringFromSelector(method_getName(methods[i]));
+                if ([selName containsString:@"Connection"] || [selName containsString:@"Endpoint"] || [selName containsString:@"IncomingData"]) {
+                    [hints addObject:selName];
+                }
+            }
+            if (methods) free(methods);
             [self stop];
-            return Failed(error, @"CoreAccessories transport methods are unavailable or have changed.");
+            return Failed(error, [NSString stringWithFormat:@"CoreAccessories transport methods are unavailable or have changed. Available: %@", [hints componentsJoinedByString:@", "]]);
         }
         // Try connection type 2, then 1; the Wi-Fi endpoint uses transport type 2.
         id connection = ((id (*)(id, SEL, NSUInteger, id))objc_msgSend)(self.client, NSSelectorFromString(create), 2, identifier);

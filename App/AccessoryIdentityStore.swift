@@ -67,6 +67,19 @@ enum AccessoryIdentityStore {
         }
     }
 
+    static var hasStagingFiles: Bool {
+        guard let directory = try? stagingDirectory() else { return false }
+        let fm = FileManager.default
+        return ["certificate.p7b", "leaf.cer", "private.x963"].allSatisfy {
+            fm.fileExists(atPath: directory.appendingPathComponent($0).path)
+        }
+    }
+
+    static func ensureStagingDirectoryExists() {
+        guard let directory = try? stagingDirectory() else { return }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
     private static func stagingDirectory() throws -> URL {
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             throw StoreError.documentsUnavailable

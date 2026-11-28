@@ -1,0 +1,77 @@
+name: Build iOS 15 TrollStore IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios15:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode & print environment
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Generate Xcode project for iOS 15.0
+        env:
+          TDS_BUNDLE_IDENTIFIER: com.hanlinzhou.SameDeviceCarPlayPoC
+          TDS_WIFI_NAME_DETECTION: "YES"
+        run: |
+          python3 Tools/generate_project.py
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" TDSCarKit.xcodeproj/project.pbxproj
+
+      - name: Build unsigned arm64 Release app (iOS 15.0)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            PRODUCT_BUNDLE_IDENTIFIER=com.hanlinzhou.SameDeviceCarPlayPoC \
+            TDS_WIFI_NAME_DETECTION=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build/ios15 \
+            build
+
+      - name: Verify Mach-O minimum OS version is 15.0
+        run: |
+          APP_BIN="build/ios15/Build/Products/Release-iphoneos/TDSCarKit.app/TDSCarKit"
+          file "$APP_BIN"
+          otool -l "$APP_BIN" | grep -A 4 LC_BUILD_VERSION
+          otool -l "$APP_BIN" | grep -A 4 LC_BUILD_VERSION | grep -q "minos 15.0"
+
+      - name: Install ldid and package TrollStore IPA
+        run: |
+          brew install ldid
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R build/ios15/Build/Products/Release-iphoneos/TDSCarKit.app build/ipa/Payload/TDSCarKit.app
+          rm -rf build/ipa/Payload/TDSCarKit.app/_CodeSignature
+          plutil -replace MinimumOSVersion -string "15.0" build/ipa/Payload/TDSCarKit.app/Info.plist
+          plutil -p build/ipa/Payload/TDSCarKit.app/Info.plist | grep -E "MinimumOSVersion|CFBundleShortVersionString|CFBundleIdentifier|UIFileSharingEnabled"
+          ldid -SApp/TrollStore.entitlements build/ipa/Payload/TDSCarKit.app/TDSCarKit
+          echo "=== Embedded Entitlements ==="
+          ldid -e build/ipa/Payload/TDSCarKit.app/TDSCarKit
+          (cd build/ipa && zip -qr ../../CarWithin-1.0.6-iOS15-TrollStore.ipa Payload)
+          shasum -a 256 CarWithin-1.0.6-iOS15-TrollStore.ipa > SHA256SUMS.txt
+          ls -lh CarWithin-1.0.6-iOS15-TrollStore.ipa
+          cat SHA256SUMS.txt
+
+      - name: Upload TrollStore IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-1.0.6-iOS15-TrollStore
+          path: |
+            CarWithin-1.0.6-iOS15-TrollStore.ipa
+            SHA256SUMS.txt
+          retention-days: 7
