@@ -86,6 +86,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var waitingForNetwork = false
     private var networkRestartCount = 0
     private var localStartupID: UUID?
+    private var pendingDeferredOutputConfig: ReceiverConfiguration?
+    private var controlConnectRetries = 0
+    private var controlRetryTask: DispatchWorkItem?
+    private var controlRetryGeneration = UUID()
     private let aspectRatioControl = ChoiceMenu(items: [CWL("预设比例")] + ReceiverConfiguration.aspectRatios.map(\.title))
     private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map { "\($0.label)（\($0.width)×\($0.height)）" })
     private let frameRateControl = ChoiceMenu(items: [CWL("自动"), "30 FPS", "60 FPS"])
@@ -721,7 +725,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             stack.widthAnchor.constraint(lessThanOrEqualToConstant: 720)
         ])
         receiver.onLog = { [weak self] in self?.log($0) }; bluetooth.onLog = { [weak self] in self?.log($0) }
-        receiver.onControlConnected = { [weak self] in self?.sameDevice.didConnectControl() }
+        receiver.onControlConnected = { [weak self] in self?.handleControlConnected() }
         receiver.onVideo = { [weak self] data, codec in
             guard let self, self.running else { return }
             if self.outputMode == .airPlay { self.airPlayLastVideoAt = ProcessInfo.processInfo.systemUptime }
@@ -1662,7 +1666,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
-        if !restartingAutomatically { networkRestartCount = 0 }
+        if !restartingAutomatically {
+            networkRestartCount = 0
+            controlConnectRetries = 0
+            controlRetryGeneration = UUID()
+        }
         clearStartupHint()
         updateCheckTask?.cancel()
         view.endEditing(true)
@@ -1770,8 +1778,16 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.controlBrowser.start()
                 self.sameDevice.start(configuration: live, identity: identity)
             }
-            prepareExternalOutput(configuration: config)
-            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer)
+            let deferZeehoUntilControl = (outputMode.zeehoProfile != nil)
+            if deferZeehoUntilControl {
+                pendingDeferredOutputConfig = config
+                updateZeehoStatus("等待 CarPlay 握手就绪…")
+            } else {
+                pendingDeferredOutputConfig = nil
+                prepareExternalOutput(configuration: config)
+            }
+            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer, startOutputs: !deferZeehoUntilControl)
+            scheduleControlConnectRetry(startupID: startupID)
             watchStartupAddress(address)
             return
         }
@@ -1842,7 +1858,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     candidate = nil
                     stableSamples = 0
                 }
-                if let address, stableSamples >= 2, UIApplication.shared.applicationState == .active {
+                if let address, stableSamples >= 6, UIApplication.shared.applicationState == .active {
                     self.log("已连上系统 Wi-Fi（\(address)），立即自动启动本机 CarPlay…")
                     self.waitingForNetwork = false
                     self.modeControl.isEnabled = true
@@ -1857,6 +1873,45 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             self.stop()
             self.statusLabel.text = CWL("未获得 Wi-Fi 地址。请连接正确的 Wi-Fi 后重试。")
         }
+    }
+
+    private func handleControlConnected() {
+        controlRetryTask?.cancel()
+        controlRetryTask = nil
+        controlConnectRetries = 0
+        sameDevice.didConnectControl()
+        if running, let deferred = pendingDeferredOutputConfig {
+            pendingDeferredOutputConfig = nil
+            prepareExternalOutput(configuration: deferred)
+            receiver.startInstrumentOutputs(configuration: deferred)
+        }
+    }
+
+    private func scheduleControlConnectRetry(startupID: UUID) {
+        controlRetryTask?.cancel()
+        let retryGen = controlRetryGeneration
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.running, self.localStartupID == startupID,
+                  !self.sameDevice.controlConnected, !self.displayedVideo else { return }
+            guard self.controlConnectRetries < 4 else { return }
+            self.controlConnectRetries += 1
+            let attempt = self.controlConnectRetries
+            self.log("4.5 秒未收到 CarPlay 控制连接（刚连上无网 Wi-Fi 系统可能还在探测），自动重建会话重试（第 \(attempt)/4 次）…")
+            self.stop(keepVehicleNavigation: true)
+            self.statusLabel.text = "正在等待 Wi-Fi 就绪并自动重连 CarPlay（\(attempt)/4）…"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, self.controlRetryGeneration == retryGen, !self.running, !self.waitingForNetwork else { return }
+                if UIApplication.shared.applicationState != .active {
+                    self.waitForLocalNetwork(waitingForVehicle: false)
+                    return
+                }
+                self.restartingAutomatically = true
+                self.toggleReceiver()
+                self.restartingAutomatically = false
+            }
+        }
+        controlRetryTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: task)
     }
 
     private func watchStartupAddress(_ initialAddress: String) {
@@ -1891,7 +1946,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         instrumentAutoStartSuppressed = instrumentAutoStartEndpoint()?.key
         if !keepVehicleNavigation {
             antBMS.setReceiving(false)
+            controlConnectRetries = 0
+            controlRetryGeneration = UUID()
         }
+        controlRetryTask?.cancel()
+        controlRetryTask = nil
+        pendingDeferredOutputConfig = nil
         localStartupID = nil
         networkStartupTask?.cancel()
         networkStartupTask = nil
