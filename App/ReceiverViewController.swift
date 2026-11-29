@@ -1643,17 +1643,49 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
     private func clearManagedHotspotConfigurations() {
-        // Joining a Wi-Fi via NEHotspotConfigurationManager marks the association as
-        // app-managed in iOS 15 wifid, which prevents Wireless CarPlay (0x4301) from
-        // opening the local RTSP control connection. Purge any leftover managed profiles
-        // created by earlier builds without touching normal system Wi-Fi settings.
         NEHotspotConfigurationManager.shared.getConfiguredSSIDs { [weak self] ssids in
             guard !ssids.isEmpty else { return }
             for ssid in ssids {
                 NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
             }
             DispatchQueue.main.async {
-                self?.log("已清理旧版 App 托管的 Wi-Fi 配置（\(ssids.joined(separator: "、"))），避免拦截 CarPlay 无线连接")
+                self?.log("已清理残留的 App 托管 Wi-Fi 配置（\(ssids.joined(separator: "、"))）")
+            }
+        }
+    }
+
+    private func savedLocalIP(for ssid: String) -> String? {
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let saved = UserDefaults.standard.string(forKey: "lastLocalIP:\(trimmed)"), !saved.isEmpty {
+            return saved
+        }
+        return outputMode.usesInstrumentWiFi ? "192.168.0.50" : "192.168.1.2"
+    }
+
+    private func rememberLocalIP(_ address: String, for ssid: String) {
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !address.isEmpty else { return }
+        UserDefaults.standard.set(address, forKey: "lastLocalIP:\(trimmed)")
+    }
+
+    private func applyHotspotWiFi(ssid: String, password: String) async -> (ok: Bool, alreadyAssociated: Bool, message: String?) {
+        let hotspot = password.isEmpty
+            ? NEHotspotConfiguration(ssid: ssid)
+            : NEHotspotConfiguration(ssid: ssid, passphrase: password, isWEP: false)
+        hotspot.joinOnce = false
+        return await withCheckedContinuation { continuation in
+            NEHotspotConfigurationManager.shared.apply(hotspot) { error in
+                if let error = error as NSError? {
+                    if error.domain == NEHotspotConfigurationErrorDomain &&
+                        error.code == NEHotspotConfigurationError.alreadyAssociated.rawValue {
+                        continuation.resume(returning: (true, true, nil))
+                    } else {
+                        continuation.resume(returning: (false, false, error.localizedDescription))
+                    }
+                } else {
+                    continuation.resume(returning: (true, false, nil))
+                }
             }
         }
     }
@@ -1728,11 +1760,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         if modeControl.selectedSegmentIndex == 1 {
             guard let identity else { return }
-            guard let address = localCarPlayAddress else {
+            let currentSSID = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let realAddress = localCarPlayAddress
+            let isOfflineBootstrap = (realAddress == nil)
+            guard let address = realAddress ?? savedLocalIP(for: currentSSID) else {
                 clearManagedHotspotConfigurations()
-                log("当前未连接 Wi-Fi，正在等待系统自动连接仪表 Wi-Fi（最多 60 秒）；若长时间未连，请在系统设置/控制中心手动选择。")
+                log("当前未连接 Wi-Fi 且未配置 Wi-Fi 预设，正在等待系统连接 Wi-Fi…")
                 waitForLocalNetwork(waitingForVehicle: false)
                 return
+            }
+            if let realAddress {
+                rememberLocalIP(realAddress, for: currentSSID)
+            } else {
+                clearManagedHotspotConfigurations()
             }
             let needsLegacyAudioForVideo = !ProcessInfo.processInfo.isOperatingSystemAtLeast(
                 OperatingSystemVersion(majorVersion: 17, minorVersion: 0, patchVersion: 0))
@@ -1746,8 +1786,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 deviceID: ReceiverConfiguration.persistentDeviceID())
             if !restartingAutomatically { autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil }
             configureDisplay(&config)
-            do { try config.validate(requiresWiFiCredentials: requiresWiFiCredentials) } catch {
-                    log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))
+            do {
+                try config.validate(requiresLocalAddress: !isOfflineBootstrap, requiresWiFiCredentials: requiresWiFiCredentials)
+            } catch {
+                log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))
                 revealSettings(); statusLabel.text = error.localizedDescription; return
             }
             liveDisplay = DisplayPlan(width: config.width, height: config.height, fps: config.maxFPS,
@@ -1764,7 +1806,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             antBMS.setReceiving(true)
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
-            statusLabel.text = CWL("正在启动本机 CarPlay…")
+            statusLabel.text = isOfflineBootstrap ? "正在一键直连仪表 Wi-Fi 并启动 CarPlay…" : CWL("正在启动本机 CarPlay…")
             UIApplication.shared.isIdleTimerDisabled = true
             let startupID = UUID()
             localStartupID = startupID
@@ -1775,8 +1817,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.sameDevice.start(configuration: live, identity: identity)
             }
             prepareExternalOutput(configuration: config)
-            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer)
-            watchStartupAddress(address)
+            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer, startOutputs: !isOfflineBootstrap)
+            if isOfflineBootstrap {
+                driveOfflineAutoJoin(bootstrapConfig: config, password: password)
+            } else {
+                watchStartupAddress(address)
+            }
             return
         }
         guard let identity else { return }
@@ -1858,6 +1904,114 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 }
             }
             guard let self else { return }
+            self.stop()
+            self.statusLabel.text = CWL("未获得 Wi-Fi 地址。请连接正确的 Wi-Fi 后重试。")
+        }
+    }
+
+    private func driveOfflineAutoJoin(bootstrapConfig: ReceiverConfiguration, password: String) {
+        let ssid = bootstrapConfig.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        log("当前未连 Wi-Fi，优先通过原生 CarPlay（0x4301）免弹窗拉起预设网络：\(ssid)（预置地址 \(bootstrapConfig.address)）…")
+        networkStartupTask?.cancel()
+        networkStartupTask = Task { [weak self] in
+            guard let self else { return }
+            // Phase 1 (0~6s): Let native iAP2 0x4301 ask iOS wifid to join the preset Wi-Fi silently.
+            var candidate: String?
+            var stableSamples = 0
+            for _ in 0..<12 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, self.running else { return }
+                self.refreshNetworkAddresses()
+                if let ip = self.localCarPlayAddress {
+                    if ip == candidate { stableSamples += 1 }
+                    else { candidate = ip; stableSamples = 1 }
+                    if stableSamples >= 2 {
+                        self.rememberLocalIP(ip, for: ssid)
+                        if ip == bootstrapConfig.address {
+                            self.log("原生 CarPlay 已静默连上 Wi-Fi（\(ip)），立即启动仪表投屏…")
+                            var liveConfig = bootstrapConfig
+                            liveConfig.address = ip
+                            self.receiver.startInstrumentOutputs(configuration: liveConfig)
+                            for _ in 0..<10 {
+                                if self.sameDevice.controlConnected || self.displayedVideo {
+                                    self.watchStartupAddress(ip)
+                                    return
+                                }
+                                try? await Task.sleep(nanoseconds: 500_000_000)
+                                guard !Task.isCancelled, self.running else { return }
+                            }
+                            self.log("Wi-Fi（\(ip)）已就绪，重新发起本机 CarPlay 握手…")
+                        } else {
+                            self.log("原生 CarPlay 已静默连上 Wi-Fi，分配到新地址 \(ip)，切换地址重连…")
+                        }
+                        self.stop(keepVehicleNavigation: true)
+                        self.restartingAutomatically = true
+                        self.toggleReceiver()
+                        self.restartingAutomatically = false
+                        return
+                    }
+                } else {
+                    candidate = nil
+                    stableSamples = 0
+                }
+            }
+
+            // Phase 2: Native 0x4301 did not bring up Wi-Fi within 6s (e.g. 2.4 GHz or AP still booting).
+            // Fall back to NEHotspotConfiguration one-tap join, then IMMEDIATELY remove the managed
+            // configuration once IP is obtained so iOS 15 wifid does not block Wireless CarPlay.
+            guard !Task.isCancelled, self.running else { return }
+            self.sameDevice.stop()
+            self.controlBrowser.stop()
+            self.receiver.stop()
+            self.statusLabel.text = "正在一键加入 \(ssid)…"
+            self.log("原生免弹窗 6 秒内未连上 \(ssid)，切换为一键弹窗加入并在获取 IP 后自动释放托管锁…")
+            let joinResult = await self.applyHotspotWiFi(ssid: ssid, password: password)
+            guard !Task.isCancelled, self.running else { return }
+            if joinResult.ok {
+                self.log(joinResult.alreadyAssociated
+                    ? "系统报告已关联 \(ssid)，正在等待局域网地址…"
+                    : "已确认一键加入 \(ssid)，正在获取局域网地址并释放托管配置…")
+                var joinedIP: String?
+                for _ in 0..<16 {
+                    if let ip = self.localCarPlayAddress { joinedIP = ip; break }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard !Task.isCancelled, self.running else { return }
+                }
+                NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+                self.log("已释放 App 托管 Wi-Fi 配置（原地址 \(joinedIP ?? "待分配")），等待网络稳定后启动 CarPlay…")
+            } else {
+                self.log("一键加入 Wi-Fi 未完成（\(joinResult.message ?? "已取消")），继续等待系统连接 \(ssid)…")
+            }
+
+            var postCandidate: String?
+            var postStable = 0
+            var warnedDrop = false
+            for tick in 0..<60 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, self.running else { return }
+                self.refreshNetworkAddresses()
+                if let ip = self.localCarPlayAddress {
+                    if ip == postCandidate { postStable += 1 }
+                    else { postCandidate = ip; postStable = 1 }
+                    if postStable >= 3, UIApplication.shared.applicationState == .active {
+                        self.rememberLocalIP(ip, for: ssid)
+                        self.log("Wi-Fi 已稳定（\(ip)），开始建立本机 CarPlay 与仪表连接…")
+                        self.stop(keepVehicleNavigation: true)
+                        self.restartingAutomatically = true
+                        self.toggleReceiver()
+                        self.restartingAutomatically = false
+                        return
+                    }
+                } else {
+                    postCandidate = nil
+                    postStable = 0
+                    if tick == 14 && !warnedDrop {
+                        warnedDrop = true
+                        self.log("释放托管配置后正在等待系统自动回连 \(ssid)（若长时间未连，请确认系统设置中已开启「自动加入」）…")
+                    }
+                }
+            }
+            guard !Task.isCancelled, self.running else { return }
             self.stop()
             self.statusLabel.text = CWL("未获得 Wi-Fi 地址。请连接正确的 Wi-Fi 后重试。")
         }

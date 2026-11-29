@@ -100,7 +100,7 @@ final class NativeReceiver {
     }
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true,
-               preferredViewer: UUID? = nil) {
+               preferredViewer: UUID? = nil, startOutputs: Bool = true) {
         let listening = onListening
         queue.async { [weak self] in
             guard let self else { return }
@@ -118,102 +118,8 @@ final class NativeReceiver {
                 DispatchQueue.main.async { self?.onBrowserDisplay?(display, viewerID) }
             }
             self.videoOutput.onStruggling = { [weak self] peer, reason in DispatchQueue.main.async { self?.onBrowserStruggling?(peer, reason) } }
-            if let target = configuration.zeehoAddress {
-                let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
-                    versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
-                    model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                    width: configuration.width, height: configuration.height, rotation: 1)
-                if configuration.zeehoProfile == .zeeho62 {
-                    let legacyPhone = Zeeho62Legacy.TailingPhoneInfo(package: phone.package, versionCode: phone.versionCode,
-                        model: phone.model, systemVersion: phone.systemVersion, width: phone.width, height: phone.height, rotation: phone.rotation)
-                    self.zeeho62.start(localAddress: configuration.address,
-                        targetAddress: configuration.zeehoAutomaticAddress ? "" : target, phone: legacyPhone,
-                        onState: { [weak self] in self?.onZeehoState?($0) },
-                        onLog: { [weak self] in self?.log($0) },
-                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核 6.2 寸解码恢复") })
-                } else {
-                    self.zeeho.start(localAddress: configuration.address,
-                        targetAddress: configuration.zeehoAutomaticAddress ? "" : target,
-                        profile: configuration.zeehoProfile, frameRate: configuration.zeehoFrameRate,
-                        bitrateOverride: configuration.zeehoBitrate.bitsPerSecond,
-                        encodeProfile: configuration.zeehoEncodeProfile,
-                        videoMode: configuration.zeehoVideoMode,
-                        sourceSize: InstrumentFrameSize(width: configuration.width, height: configuration.height), phone: phone,
-                        onState: { [weak self] in self?.onZeehoState?($0) },
-                        onLog: { [weak self] in self?.log($0) },
-                        requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("极核解码恢复")) })
-                }
-            }
-            if let profile = configuration.cfmotoProfile,
-               let target = configuration.cfmotoAddress.flatMap({ $0.isEmpty ? nil : $0 })
-                   ?? PxcConnection.gateway(for: configuration.address) {
-                let output = profile == .sixInch ? self.cfmoto62 : self.cfmoto5
-                let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
-                    versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
-                    model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                    width: configuration.width, height: configuration.height, rotation: 1)
-                output.start(localAddress: configuration.address, targetAddress: target, phone: phone, profile: profile,
-                             onState: { [weak self] in self?.onCfmotoState?($0) },
-                             onLog: { [weak self] in self?.log($0) },
-                             requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") },
-                             onGiveUp: { [weak self] in
-                                 self?.queue.async { [weak self] in self?.fail("春风仪表持续连接失败超过 3 分钟，已停止 CarPlay") }
-                             })
-            }
-            if let profile = configuration.motorcycleProfile {
-                let address = configuration.motorcycleAddress ?? ""
-                let state: (String) -> Void = { [weak self] in self?.onMotorcycleState?($0) }
-                let log: (String) -> Void = { [weak self] in self?.log($0) }
-                let keyframe: () -> Void = { [weak self] in self?.requestKeyFrame(reason: "摩托车仪表解码恢复") }
-                if profile.transport == .easyConn {
-                    let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
-                        versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
-                        model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                        width: configuration.width, height: configuration.height, rotation: 1)
-                    self.motorcyclePXC.start(localAddress: configuration.address, targetAddress: address, phone: phone,
-                        profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe)
-                } else {
-                    let target = address.isEmpty ? (PxcConnection.gateway(for: configuration.address) ?? profile.defaultAddress) : address
-                    self.motorcycle.start(localAddress: configuration.address, targetAddress: target,
-                        device: configuration.motorcycleBluetoothID, profile: profile,
-                        eryaVideoPort: configuration.eryaVideoPort, eryaControlPort: configuration.eryaControlPort,
-                        onState: state, onLog: log, requestKeyframe: keyframe)
-                }
-            }
-            if let target = configuration.ninebotAddress {
-                self.ninebot.start(localAddress: configuration.address, targetAddress: target, mode: configuration.ninebotMode,
-                    onState: { [weak self] in self?.onNinebotState?($0) },
-                    onLog: { [weak self] in self?.log($0) },
-                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("九号解码恢复")) })
-            }
-            if let target = configuration.tailingAddress {
-                self.tailing.onLog = { [weak self] in self?.log($0) }
-                self.tailing.onState = { [weak self] in self?.onTailingState?($0) }
-                self.tailing.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: CWL("台铃解码恢复")) }
-                let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
-                    versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
-                    model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                    width: configuration.width, height: configuration.height, rotation: 1)
-                self.tailing.start(localAddress: configuration.address, targetAddress: target, phone: phone)
-            }
-            if configuration.carLifeEnabled {
-                self.carLife.onLog = { [weak self] in self?.log($0) }
-                self.carLife.onState = { [weak self] in self?.onCarLifeState?($0) }
-                self.carLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
-                self.carLife.onControl = { [weak self] in self?.press($0) }
-                self.carLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
-                self.carLife.start(targetAddress: configuration.carLifeAddress, width: configuration.width,
-                                   height: configuration.height, fps: configuration.maxFPS)
-            }
-            if let address = configuration.carLinkRelayAddress {
-                self.carLink.onState = { [weak self] status in
-                    self?.log(status)
-                    DispatchQueue.main.async { [weak self] in self?.onCarLinkState?(status) }
-                }
-                self.carLink.onTouches = { [weak self] in self?.touches(source: "carlink-relay", $0) }
-                self.carLink.onControl = { [weak self] in self?.press($0) }
-                self.carLink.onKeyframe = { [weak self] in self?.requestKeyFrame(reason: CWL("CarLink 中继")) }
-                self.carLink.start(host: address, port: ReceiverConfiguration.carLinkRelayPort, fps: configuration.maxFPS)
+            if startOutputs {
+                self.startInstrumentOutputsOnQueue(configuration)
             }
             if let port = configuration.videoOutputPort {
                 self.videoOutput.start(port: port, securePort: configuration.secureVideoOutputPort,
@@ -236,6 +142,113 @@ final class NativeReceiver {
             }
             self.log(CWL("请求 {1}×{2} @ {3} FPS，{4}；音频{5}", [String(describing: configuration.width), String(describing: configuration.height), String(describing: configuration.maxFPS), String(describing: configuration.videoCodec.displayName), String(describing: configuration.audioEnabled ? CWL("已启用（PCM/AAC/Opus）") : CWL("已关闭"))]))
             self.listen(configuration: configuration, identity: identity, port: configuration.port, onReady: listening)
+        }
+    }
+
+    func startInstrumentOutputs(configuration: ReceiverConfiguration) {
+        queue.async { [weak self] in
+            guard let self, self.listener != nil else { return }
+            self.startInstrumentOutputsOnQueue(configuration)
+        }
+    }
+
+    private func startInstrumentOutputsOnQueue(_ configuration: ReceiverConfiguration) {
+        if let target = configuration.zeehoAddress {
+            let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
+                versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
+                model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                width: configuration.width, height: configuration.height, rotation: 1)
+            if configuration.zeehoProfile == .zeeho62 {
+                let legacyPhone = Zeeho62Legacy.TailingPhoneInfo(package: phone.package, versionCode: phone.versionCode,
+                    model: phone.model, systemVersion: phone.systemVersion, width: phone.width, height: phone.height, rotation: phone.rotation)
+                self.zeeho62.start(localAddress: configuration.address,
+                    targetAddress: configuration.zeehoAutomaticAddress ? "" : target, phone: legacyPhone,
+                    onState: { [weak self] in self?.onZeehoState?($0) },
+                    onLog: { [weak self] in self?.log($0) },
+                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核 6.2 寸解码恢复") })
+            } else {
+                self.zeeho.start(localAddress: configuration.address,
+                    targetAddress: configuration.zeehoAutomaticAddress ? "" : target,
+                    profile: configuration.zeehoProfile, frameRate: configuration.zeehoFrameRate,
+                    bitrateOverride: configuration.zeehoBitrate.bitsPerSecond,
+                    encodeProfile: configuration.zeehoEncodeProfile,
+                    videoMode: configuration.zeehoVideoMode,
+                    sourceSize: InstrumentFrameSize(width: configuration.width, height: configuration.height), phone: phone,
+                    onState: { [weak self] in self?.onZeehoState?($0) },
+                    onLog: { [weak self] in self?.log($0) },
+                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("极核解码恢复")) })
+            }
+        }
+        if let profile = configuration.cfmotoProfile,
+           let target = configuration.cfmotoAddress.flatMap({ $0.isEmpty ? nil : $0 })
+               ?? PxcConnection.gateway(for: configuration.address) {
+            let output = profile == .sixInch ? self.cfmoto62 : self.cfmoto5
+            let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
+                versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
+                model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                width: configuration.width, height: configuration.height, rotation: 1)
+            output.start(localAddress: configuration.address, targetAddress: target, phone: phone, profile: profile,
+                         onState: { [weak self] in self?.onCfmotoState?($0) },
+                         onLog: { [weak self] in self?.log($0) },
+                         requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "春风解码恢复") },
+                         onGiveUp: { [weak self] in
+                             self?.queue.async { [weak self] in self?.fail("春风仪表持续连接失败超过 3 分钟，已停止 CarPlay") }
+                         })
+        }
+        if let profile = configuration.motorcycleProfile {
+            let address = configuration.motorcycleAddress ?? ""
+            let state: (String) -> Void = { [weak self] in self?.onMotorcycleState?($0) }
+            let log: (String) -> Void = { [weak self] in self?.log($0) }
+            let keyframe: () -> Void = { [weak self] in self?.requestKeyFrame(reason: "摩托车仪表解码恢复") }
+            if profile.transport == .easyConn {
+                let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
+                    versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
+                    model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                    width: configuration.width, height: configuration.height, rotation: 1)
+                self.motorcyclePXC.start(localAddress: configuration.address, targetAddress: address, phone: phone,
+                    profile: profile.pxcProfile, onState: state, onLog: log, requestKeyframe: keyframe)
+            } else {
+                let target = address.isEmpty ? (PxcConnection.gateway(for: configuration.address) ?? profile.defaultAddress) : address
+                self.motorcycle.start(localAddress: configuration.address, targetAddress: target,
+                    device: configuration.motorcycleBluetoothID, profile: profile,
+                    eryaVideoPort: configuration.eryaVideoPort, eryaControlPort: configuration.eryaControlPort,
+                    onState: state, onLog: log, requestKeyframe: keyframe)
+            }
+        }
+        if let target = configuration.ninebotAddress {
+            self.ninebot.start(localAddress: configuration.address, targetAddress: target, mode: configuration.ninebotMode,
+                onState: { [weak self] in self?.onNinebotState?($0) },
+                onLog: { [weak self] in self?.log($0) },
+                requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: CWL("九号解码恢复")) })
+        }
+        if let target = configuration.tailingAddress {
+            self.tailing.onLog = { [weak self] in self?.log($0) }
+            self.tailing.onState = { [weak self] in self?.onTailingState?($0) }
+            self.tailing.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: CWL("台铃解码恢复")) }
+            let phone = configuration.tailingPhoneInfo ?? TailingPhoneInfo(package: Bundle.main.bundleIdentifier ?? "CarWithin",
+                versionCode: Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0,
+                model: "iPhone", systemVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                width: configuration.width, height: configuration.height, rotation: 1)
+            self.tailing.start(localAddress: configuration.address, targetAddress: target, phone: phone)
+        }
+        if configuration.carLifeEnabled {
+            self.carLife.onLog = { [weak self] in self?.log($0) }
+            self.carLife.onState = { [weak self] in self?.onCarLifeState?($0) }
+            self.carLife.onTouches = { [weak self] in self?.touches(source: "carlife", $0) }
+            self.carLife.onControl = { [weak self] in self?.press($0) }
+            self.carLife.onKeyframeRequest = { [weak self] in self?.requestKeyFrame(reason: $0) }
+            self.carLife.start(targetAddress: configuration.carLifeAddress, width: configuration.width,
+                               height: configuration.height, fps: configuration.maxFPS)
+        }
+        if let address = configuration.carLinkRelayAddress {
+            self.carLink.onState = { [weak self] status in
+                self?.log(status)
+                DispatchQueue.main.async { [weak self] in self?.onCarLinkState?(status) }
+            }
+            self.carLink.onTouches = { [weak self] in self?.touches(source: "carlink-relay", $0) }
+            self.carLink.onControl = { [weak self] in self?.press($0) }
+            self.carLink.onKeyframe = { [weak self] in self?.requestKeyFrame(reason: CWL("CarLink 中继")) }
+            self.carLink.start(host: address, port: ReceiverConfiguration.carLinkRelayPort, fps: configuration.maxFPS)
         }
     }
     private func listen(configuration: ReceiverConfiguration, identity: AccessoryIdentity, port: UInt16?, onReady: ((UInt16) -> Void)?) {
