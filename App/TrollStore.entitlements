@@ -14,10 +14,14 @@
 	<true/>
 	<key>com.apple.wifi.manager-access</key>
 	<true/>
+	<key>com.apple.bluetooth.system</key>
+	<true/>
 	<key>com.apple.security.exception.mach-lookup.global-name</key>
 	<array>
 		<string>com.apple.wifi.manager</string>
 		<string>com.apple.wifi.sharekit</string>
+		<string>com.apple.server.bluetooth.classic.xpc</string>
+		<string>com.apple.BluetoothServices</string>
 	</array>
 </dict>
 </plist>

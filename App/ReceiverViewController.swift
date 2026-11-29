@@ -405,6 +405,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var autoBackgroundAfterStart = false
     private var preservingAutoBackground = false
     private var autoBackgroundTask: DispatchWorkItem?
+    private var vehicleShutdownTask: Task<Void, Never>?
+    private let shutdownReasonLock = NSLock()
+    private var cachedVehiclePoweredOffReason: String?
     private var identity: AccessoryIdentity?
     private var running = false
     private var checkingForUpdates = false
@@ -753,6 +756,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     if UIDevice.current.userInterfaceIdiom == .pad { self.showFullscreen() }
                     self.updatePictureInPicturePolicy()
                     self.scheduleAutoBackgroundIfRequested()
+                    self.startVehicleShutdownMonitor()
                 }
                 self.pictureInPicture.sourceMayBeReady()
             } catch {
@@ -781,6 +785,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         receiver.onZeehoState = { [weak self] message in
             guard let self, self.running, self.outputMode.zeehoProfile != nil else { return }
             self.updateZeehoStatus(message)
+        }
+        receiver.shouldAbortZeehoReconnect = { [weak self] in
+            guard let self else { return nil }
+            return self.vehiclePoweredOffReasonSync()
+        }
+        receiver.onZeehoGiveUp = { [weak self] reason in
+            guard let self, self.running else { return }
+            self.log("自动停止投屏：\(reason)")
+            self.stop()
         }
         receiver.onMotorcycleState = { [weak self] message in
             guard let self, self.running, self.outputMode.motorcycleProfile != nil else { return }
@@ -1906,6 +1919,76 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func setCachedVehiclePoweredOffReason(_ reason: String?) {
+        shutdownReasonLock.lock()
+        cachedVehiclePoweredOffReason = reason
+        shutdownReasonLock.unlock()
+    }
+
+    private func vehiclePoweredOffReasonSync() -> String? {
+        shutdownReasonLock.lock()
+        defer { shutdownReasonLock.unlock() }
+        return cachedVehiclePoweredOffReason
+    }
+
+    private func startVehicleShutdownMonitor() {
+        vehicleShutdownTask?.cancel()
+        setCachedVehiclePoweredOffReason(nil)
+        guard outputMode.usesInstrumentWiFi else { return }
+        let targetSSID = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetSSID.isEmpty else { return }
+
+        let initialBT = BluetoothPresenceMonitor.shared.presence(named: targetSSID)
+        switch initialBT {
+        case .connected:
+            log("熄火监测已启用：已检测到同名蓝牙「\(targetSSID)」在线（双断即自动停机）")
+        case .disconnected:
+            log("熄火监测已启用：同名蓝牙「\(targetSSID)」当前未连，已开启仪表 Wi-Fi（10 秒）与有限次重连（5 次）兜底")
+        case .unavailable:
+            log("熄火监测已启用：已开启仪表 Wi-Fi 掉线（10 秒）与有限次重连（5 次）自动停机兜底")
+        }
+
+        vehicleShutdownTask = Task { [weak self] in
+            var dualDropTicks = 0
+            var wifiGoneTicks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, let self, self.running, self.displayedVideo else { return }
+                let activeSSID = MobileWiFiJoiner.shared.currentSSID()
+                let wifiGone = (self.localCarPlayAddress == nil) || (activeSSID != nil && activeSSID != targetSSID)
+                let btState = BluetoothPresenceMonitor.shared.presence(named: targetSSID)
+
+                if wifiGone {
+                    wifiGoneTicks += 1
+                    if btState == .disconnected {
+                        dualDropTicks += 1
+                        self.setCachedVehiclePoweredOffReason("仪表 Wi-Fi 与同名蓝牙「\(targetSSID)」均已断开（判定车辆已关机）")
+                    } else {
+                        dualDropTicks = 0
+                        if wifiGoneTicks >= 3 {
+                            self.setCachedVehiclePoweredOffReason("仪表 Wi-Fi「\(targetSSID)」已持续断开")
+                        }
+                    }
+                } else {
+                    wifiGoneTicks = 0
+                    dualDropTicks = 0
+                    self.setCachedVehiclePoweredOffReason(nil)
+                }
+
+                if dualDropTicks >= 2 {
+                    self.log("检测到仪表 Wi-Fi 与同名蓝牙「\(targetSSID)」均已断开，判定车辆已关机，自动停止 CarPlay 与后台保活。")
+                    self.stop()
+                    return
+                }
+                if wifiGoneTicks >= 5 {
+                    self.log("检测到仪表 Wi-Fi「\(targetSSID)」已断开超过 10 秒，判定车辆已关机或离开范围，自动停止 CarPlay 与后台保活。")
+                    self.stop()
+                    return
+                }
+            }
+        }
+    }
+
     private func waitForLocalNetwork(waitingForVehicle: Bool) {
         waitingForNetwork = true
         modeControl.isEnabled = false
@@ -2109,6 +2192,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         autoBackgroundTask?.cancel()
         autoBackgroundTask = nil
+        vehicleShutdownTask?.cancel()
+        vehicleShutdownTask = nil
+        setCachedVehiclePoweredOffReason(nil)
         pendingControlRetry = false
         controlRetryTask?.cancel()
         controlRetryTask = nil

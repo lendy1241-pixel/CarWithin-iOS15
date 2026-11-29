@@ -59,6 +59,8 @@ final class NativeReceiver {
     private let zeeho = ZeehoOutput()
     private let zeeho62 = Zeeho62Legacy.ZeehoOutput()
     var onZeehoState: ((String) -> Void)?
+    var shouldAbortZeehoReconnect: (() -> String?)?
+    var onZeehoGiveUp: ((String) -> Void)?
     private let ninebot = NinebotOutput()
     var onNinebotState: ((String) -> Void)?
     var onMotorcycleState: ((String) -> Void)?
@@ -165,7 +167,9 @@ final class NativeReceiver {
                     targetAddress: configuration.zeehoAutomaticAddress ? "" : target, phone: legacyPhone,
                     onState: { [weak self] in self?.onZeehoState?($0) },
                     onLog: { [weak self] in self?.log($0) },
-                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核 6.2 寸解码恢复") })
+                    requestKeyframe: { [weak self] in self?.requestKeyFrame(reason: "极核 6.2 寸解码恢复") },
+                    shouldAbortReconnect: { [weak self] in self?.shouldAbortZeehoReconnect?() },
+                    onGiveUp: { [weak self] reason in self?.onZeehoGiveUp?(reason) })
             } else {
                 self.zeeho.start(localAddress: configuration.address,
                     targetAddress: configuration.zeehoAutomaticAddress ? "" : target,

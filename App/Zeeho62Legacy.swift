@@ -27,9 +27,13 @@ enum Zeeho62Legacy {
         deinit { stop() }
 
         func start(localAddress: String, targetAddress: String, phone: TailingPhoneInfo, onState: @escaping (String) -> Void,
-                   onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void) {
+                   onLog: @escaping (String) -> Void, requestKeyframe: @escaping () -> Void,
+                   shouldAbortReconnect: @escaping () -> String? = { nil },
+                   onGiveUp: @escaping (String) -> Void = { _ in }) {
             stop()
-            let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress, phone: phone, onState: onState, onLog: onLog, requestKeyframe: requestKeyframe)
+            let next = Session(queue: queue, localAddress: localAddress, targetAddress: targetAddress, phone: phone,
+                               onState: onState, onLog: onLog, requestKeyframe: requestKeyframe,
+                               shouldAbortReconnect: shouldAbortReconnect, onGiveUp: onGiveUp)
             session = next
             queue.sync { next.setBMSOverlay(bmsImage, configuration: bmsConfiguration) }
             next.start()
@@ -52,6 +56,9 @@ enum Zeeho62Legacy {
             let onState: (String) -> Void
             let onLog: (String) -> Void
             let requestKeyframe: () -> Void
+            let shouldAbortReconnect: () -> String?
+            let onGiveUp: (String) -> Void
+            private let maxReconnectAttempts = 5
             private let lock = NSLock()
             private var cancelled = false
             private var acceptingFrames = true
@@ -93,7 +100,7 @@ enum Zeeho62Legacy {
             private var status = ""
 
             init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-                 requestKeyframe: @escaping () -> Void) {
+                 requestKeyframe: @escaping () -> Void, shouldAbortReconnect: @escaping () -> String?, onGiveUp: @escaping (String) -> Void) {
                 self.queue = queue
                 self.localAddress = localAddress
                 self.targetAddress = targetAddress
@@ -101,6 +108,8 @@ enum Zeeho62Legacy {
                 self.onState = onState
                 self.onLog = onLog
                 self.requestKeyframe = requestKeyframe
+                self.shouldAbortReconnect = shouldAbortReconnect
+                self.onGiveUp = onGiveUp
             }
 
             func start() {
@@ -176,10 +185,33 @@ enum Zeeho62Legacy {
                             }
                         } catch {
                             if active {
+                                if let abortReason = shouldAbortReconnect() {
+                                    onLog("极核连接中断（\(error.localizedDescription)）；\(abortReason)，停止重连。")
+                                    report("车辆已关机，投屏已自动停止")
+                                    lock.withLock {
+                                        cancelled = true
+                                        if connection === conn { connection = nil }
+                                    }
+                                    conn.close()
+                                    DispatchQueue.main.async { [onGiveUp] in onGiveUp(abortReason) }
+                                    break
+                                }
                                 reconnectAttempt += 1
+                                if reconnectAttempt > maxReconnectAttempts {
+                                    let reason = "极核连续重连 \(maxReconnectAttempts) 次均失败"
+                                    onLog("\(reason)（最后错误：\(error.localizedDescription)），自动停止投屏以省电。")
+                                    report("极核多次重连失败，已自动停止")
+                                    lock.withLock {
+                                        cancelled = true
+                                        if connection === conn { connection = nil }
+                                    }
+                                    conn.close()
+                                    DispatchQueue.main.async { [onGiveUp] in onGiveUp(reason) }
+                                    break
+                                }
                                 let delay = min(Double(reconnectAttempt) * 2.0, 6.0)
-                                onLog("极核连接中断（\(error.localizedDescription)），\(Int(delay)) 秒后自动重连（第 \(reconnectAttempt) 次）…")
-                                report("极核断线，正在自动重连（第 \(reconnectAttempt) 次）…")
+                                onLog("极核连接中断（\(error.localizedDescription)），\(Int(delay)) 秒后自动重连（第 \(reconnectAttempt)/\(maxReconnectAttempts) 次）…")
+                                report("极核断线，正在自动重连（第 \(reconnectAttempt)/\(maxReconnectAttempts) 次）…")
                             }
                         }
                         lock.withLock { if connection === conn { connection = nil } }
@@ -195,6 +227,13 @@ enum Zeeho62Legacy {
                         let steps = max(1, Int((delay / 0.2).rounded()))
                         for _ in 0..<steps where active {
                             Thread.sleep(forTimeInterval: 0.2)
+                        }
+                        if active, let abortReason = shouldAbortReconnect() {
+                            onLog("极核重连等待期间检测到：\(abortReason)，停止重连。")
+                            report("车辆已关机，投屏已自动停止")
+                            lock.withLock { cancelled = true }
+                            DispatchQueue.main.async { [onGiveUp] in onGiveUp(abortReason) }
+                            break
                         }
                     }
                     queue.async { [self] in close() }
