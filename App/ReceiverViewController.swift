@@ -402,6 +402,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     override var prefersStatusBarHidden: Bool { fullscreenContainer != nil }
     override var prefersHomeIndicatorAutoHidden: Bool { fullscreenContainer != nil }
     private var displayedVideo = false
+    private var autoBackgroundAfterStart = false
+    private var preservingAutoBackground = false
+    private var autoBackgroundTask: DispatchWorkItem?
     private var identity: AccessoryIdentity?
     private var running = false
     private var checkingForUpdates = false
@@ -749,6 +752,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.log(CWL("视频已送入本机显示层"))
                     if UIDevice.current.userInterfaceIdiom == .pad { self.showFullscreen() }
                     self.updatePictureInPicturePolicy()
+                    self.scheduleAutoBackgroundIfRequested()
                 }
                 self.pictureInPicture.sourceMayBeReady()
             } catch {
@@ -1668,6 +1672,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func toggleReceiver() {
         if running || waitingForNetwork { stop(); return }
         if !restartingAutomatically {
+            if !preservingAutoBackground { autoBackgroundAfterStart = false }
             networkRestartCount = 0
             controlConnectRetries = 0
             controlRetryGeneration = UUID()
@@ -1858,8 +1863,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         switch command.lowercased() {
         case "start":
             guard !running, !waitingForNetwork, identity != nil else { return }
+            autoBackgroundAfterStart = false
             log("收到快捷指令命令：carwithin://start，正在自动启动…")
             toggleReceiver()
+        case "start-bg", "startbg":
+            if running, displayedVideo {
+                autoBackgroundAfterStart = true
+                scheduleAutoBackgroundIfRequested(delay: 0.4)
+                return
+            }
+            guard !running, !waitingForNetwork, identity != nil else { return }
+            autoBackgroundAfterStart = true
+            preservingAutoBackground = true
+            log("收到快捷指令命令：carwithin://start-bg，出画后将自动退回后台静默运行…")
+            toggleReceiver()
+            preservingAutoBackground = false
         case "stop":
             guard running || waitingForNetwork else { return }
             log("收到快捷指令命令：carwithin://stop，正在停止…")
@@ -1867,6 +1885,25 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         default:
             break
         }
+    }
+
+    private func scheduleAutoBackgroundIfRequested(delay: TimeInterval = 1.8) {
+        guard autoBackgroundAfterStart else { return }
+        autoBackgroundTask?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.autoBackgroundAfterStart, self.running, self.displayedVideo else { return }
+            self.autoBackgroundAfterStart = false
+            self.autoBackgroundTask = nil
+            guard UIApplication.shared.applicationState == .active else { return }
+            guard self.keepAlive.isRunning || self.pictureInPicture.canKeepSessionInBackground else {
+                self.log("后台保活未开启，保持前台以免投屏中断")
+                return
+            }
+            self.log("CarPlay 已出画且后台保活就绪，正在自动退回桌面转入纯后台静默运行…")
+            _ = UIApplication.shared.perform(Selector(("suspend")))
+        }
+        autoBackgroundTask = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func waitForLocalNetwork(waitingForVehicle: Bool) {
@@ -1898,7 +1935,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.modeControl.isEnabled = true
                     self.setEditing(true)
                     self.restartingAutomatically = self.networkRestartCount > 0
+                    self.preservingAutoBackground = true
                     self.toggleReceiver()
+                    self.preservingAutoBackground = false
                     self.restartingAutomatically = false
                     return
                 }
@@ -1968,7 +2007,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.modeControl.isEnabled = true
                     self.setEditing(true)
                     self.restartingAutomatically = self.networkRestartCount > 0
+                    self.preservingAutoBackground = true
                     self.toggleReceiver()
+                    self.preservingAutoBackground = false
                     self.restartingAutomatically = false
                     return
                 }
@@ -2061,10 +2102,13 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartSuppressed = instrumentAutoStartEndpoint()?.key
         if !keepVehicleNavigation {
+            autoBackgroundAfterStart = false
             antBMS.setReceiving(false)
             controlConnectRetries = 0
             controlRetryGeneration = UUID()
         }
+        autoBackgroundTask?.cancel()
+        autoBackgroundTask = nil
         pendingControlRetry = false
         controlRetryTask?.cancel()
         controlRetryTask = nil

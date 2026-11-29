@@ -33,16 +33,17 @@ final class MobileWiFiJoiner {
     private var lastKnownNetworks: CFArray?
     private var retainedCopy: AnyObject?
 
+    private let maxRounds = 4
+    private var currentRound = 0
+    private var triedPasswordFallback = false
     private var activeAttemptID: UInt64 = 0
     private var activeTargetSSID: String = ""
     private var activePassword: String = ""
     private var activeLog: ((String) -> Void)?
     private var activeCompletion: ((JoinOutcome) -> Void)?
     private var activeTimeoutWork: DispatchWorkItem?
-    private var remainingScanRetries: Int = 0
+    private var retryWork: DispatchWorkItem?
     private var activeScannedRef: UnsafeRawPointer?
-    private var activeKnownRef: UnsafeRawPointer?
-    private var associatePhase: Int = 0 // 0=scanned, 1=known, 2=scanned+password
 
     private init() {}
 
@@ -131,10 +132,11 @@ final class MobileWiFiJoiner {
         activeAttemptID &+= 1
         activeTimeoutWork?.cancel()
         activeTimeoutWork = nil
+        retryWork?.cancel()
+        retryWork = nil
         activeCompletion = nil
         activeLog = nil
         activeScannedRef = nil
-        activeKnownRef = nil
         retainedCopy = nil
         if let device {
             sym("WiFiDeviceClientScanCancel", (@convention(c) (UnsafeRawPointer) -> Void).self)?(device)
@@ -172,32 +174,51 @@ final class MobileWiFiJoiner {
         activePassword = password
         activeLog = log
         activeCompletion = completion
-        remainingScanRetries = 1
+        currentRound = 0
+        triedPasswordFallback = false
         activeScannedRef = nil
-        activeKnownRef = nil
         retainedCopy = nil
-        associatePhase = 0
 
+        // Up to 4 cooled-down scan+associate rounds (~16s) to ride through scooter cold-boot AP warmup.
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.activeAttemptID == attemptID else { return }
-            self.finish(attemptID: attemptID, outcome: .failed("MobileWiFi 扫描/连网超过 9 秒未响应"))
+            self.finish(attemptID: attemptID, outcome: .failed("MobileWiFi 扫描/连网超过 20 秒未完成"))
         }
         activeTimeoutWork = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 9.0, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0, execute: timeout)
 
         // Ensure Wi-Fi radio is powered on before scanning.
         if let getPower = sym("WiFiManagerClientGetPower", (@convention(c) (UnsafeMutableRawPointer) -> UInt8).self),
            getPower(manager) == 0 {
             log("MobileWiFi 检测到 Wi-Fi 已关闭，正在自动开启…")
             sym("WiFiManagerClientSetPower", (@convention(c) (UnsafeMutableRawPointer, UInt8) -> Void).self)?(manager, 1)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                guard let self, self.activeAttemptID == attemptID else { return }
-                self.startScan(attemptID: attemptID, device: device)
-            }
+            scheduleNextRound(attemptID: attemptID, delay: 1.2)
             return
         }
 
         log("MobileWiFi 已就绪（\(deviceName)），正在免弹窗扫描并直连 \(trimmed)…")
+        runRound(attemptID: attemptID, device: device)
+    }
+
+    private func scheduleNextRound(attemptID: UInt64, delay: TimeInterval) {
+        retryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeAttemptID == attemptID, let device = self.device else { return }
+            self.runRound(attemptID: attemptID, device: device)
+        }
+        retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func runRound(attemptID: UInt64, device: UnsafeRawPointer) {
+        guard activeAttemptID == attemptID else { return }
+        if let active = currentSSID(), active == activeTargetSSID {
+            activeLog?("MobileWiFi 确认已连上 \(active)（\(deviceName)）")
+            finish(attemptID: attemptID, outcome: .associated(alreadyConnected: false))
+            return
+        }
+        currentRound += 1
+        activeScannedRef = nil
         startScan(attemptID: attemptID, device: device)
     }
 
@@ -220,18 +241,29 @@ final class MobileWiFiJoiner {
 
         let rc = scanAsync(device, [:] as CFDictionary, callback, Unmanaged.passUnretained(self).toOpaque())
         if rc != 0 {
-            finish(attemptID: attemptID, outcome: .failed("WiFiDeviceClientScanAsync 调用失败（错误码 \(rc)）"))
+            if currentRound < maxRounds {
+                activeLog?("MobileWiFi 第 \(currentRound)/\(maxRounds) 轮扫描启动返回 code=\(rc)，2 秒后重试…")
+                scheduleNextRound(attemptID: attemptID, delay: 2.0)
+            } else {
+                finish(attemptID: attemptID, outcome: .failed("WiFiDeviceClientScanAsync 启动失败（错误码 \(rc)）"))
+            }
         }
     }
 
     private func handleScanResult(results: CFArray?, error: Int32) {
         let attemptID = activeAttemptID
         guard activeCompletion != nil else { return }
-        guard error == 0, let results else {
-            finish(attemptID: attemptID, outcome: .failed("MobileWiFi 扫描返回错误（code=\(error)）"))
+        if error != 0 || results == nil {
+            if currentRound < maxRounds {
+                activeLog?("MobileWiFi 第 \(currentRound)/\(maxRounds) 轮扫描返回错误（code=\(error)），2 秒后重试…")
+                scheduleNextRound(attemptID: attemptID, delay: 2.0)
+            } else {
+                finish(attemptID: attemptID, outcome: .failed("MobileWiFi 扫描返回错误（code=\(error)）"))
+            }
             return
         }
 
+        guard let results else { return }
         lastScanResults = results
         let total = CFArrayGetCount(results)
         let target = activeTargetSSID
@@ -250,34 +282,26 @@ final class MobileWiFiJoiner {
         }
 
         guard let scannedRef = bestMatch else {
-            if remainingScanRetries > 0, let device {
-                remainingScanRetries -= 1
-                activeLog?("MobileWiFi 首次扫描（共 \(total) 个热点）未发现 \(target)，1 秒后重试一次…")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    guard let self, self.activeAttemptID == attemptID else { return }
-                    self.startScan(attemptID: attemptID, device: device)
-                }
+            if currentRound < maxRounds {
+                activeLog?("MobileWiFi 第 \(currentRound)/\(maxRounds) 轮扫描（共 \(total) 个热点）未发现 \(target)，1.5 秒后重试…")
+                scheduleNextRound(attemptID: attemptID, delay: 1.5)
                 return
             }
-            finish(attemptID: attemptID, outcome: .failed("MobileWiFi 扫描（共 \(total) 个热点）未发现 \(target)，请确认仪表已开机"))
+            finish(attemptID: attemptID, outcome: .failed("MobileWiFi 连续 \(maxRounds) 轮扫描（最近共 \(total) 个热点）未发现 \(target)，请确认仪表已开机"))
             return
         }
 
-        // Look up matching known network in system saved list.
-        let knownRef = findKnownNetwork(ssid: target)
+        let isKnown = findKnownNetwork(ssid: target) != nil
         activeScannedRef = scannedRef
-        activeKnownRef = knownRef
-        let knownTag = knownRef != nil ? "已保存网络" : "新网络"
-        activeLog?("MobileWiFi 扫描命中 \(target)（共 \(total) 个热点，RSSI \(bestRSSI) dBm，\(knownTag)），正在静默关联…")
+        let knownTag = isKnown ? "已保存网络" : "新网络"
+        activeLog?("MobileWiFi 第 \(currentRound)/\(maxRounds) 轮扫描命中 \(target)（共 \(total) 个热点，RSSI \(bestRSSI) dBm，\(knownTag)），正在静默关联…")
 
-        if knownRef != nil {
-            associatePhase = 0
+        if isKnown {
             startAssociate(attemptID: attemptID, networkRef: scannedRef, label: "扫描节点（复用系统密码）")
         } else if !activePassword.isEmpty {
-            associatePhase = 2
+            triedPasswordFallback = true
             associateWithPasswordCopy(attemptID: attemptID, baseRef: scannedRef)
         } else {
-            associatePhase = 0
             startAssociate(attemptID: attemptID, networkRef: scannedRef, label: "开放/扫描节点")
         }
     }
@@ -315,7 +339,12 @@ final class MobileWiFiJoiner {
 
         let rc = associateAsync(device, networkRef, callback, Unmanaged.passUnretained(self).toOpaque())
         if rc != 0 {
-            finish(attemptID: attemptID, outcome: .failed("WiFiDeviceClientAssociateAsync（\(label)）启动失败（code=\(rc)）"))
+            if currentRound < maxRounds {
+                activeLog?("MobileWiFi 第 \(currentRound)/\(maxRounds) 轮关联启动返回 code=\(rc)（\(label)），2 秒后重新扫网重试…")
+                scheduleNextRound(attemptID: attemptID, delay: 2.0)
+            } else {
+                finish(attemptID: attemptID, outcome: .failed("WiFiDeviceClientAssociateAsync（\(label)）启动失败（code=\(rc)）"))
+            }
         }
     }
 
@@ -329,32 +358,46 @@ final class MobileWiFiJoiner {
             return
         }
 
-        // Fall back across candidate network references if the first attempt returned a non-zero error.
-        if associatePhase == 0, let knownRef = activeKnownRef {
-            associatePhase = 1
-            activeLog?("MobileWiFi 首次关联返回 code=\(error)，尝试使用已保存配置记录重连…")
-            startAssociate(attemptID: attemptID, networkRef: knownRef, label: "系统已知记录")
-            return
-        }
-        if associatePhase < 2, let scannedRef = activeScannedRef, !activePassword.isEmpty {
-            associatePhase = 2
-            activeLog?("MobileWiFi 关联返回 code=\(error)，尝试附带 App 预设密码重连…")
-            associateWithPasswordCopy(attemptID: attemptID, baseRef: scannedRef)
+        if let active = currentSSID(), active == activeTargetSSID {
+            activeLog?("MobileWiFi 回调 code=\(error)，但已确认连上 \(activeTargetSSID)")
+            finish(attemptID: attemptID, outcome: .associated(alreadyConnected: false))
             return
         }
 
-        finish(attemptID: attemptID, outcome: .failed("MobileWiFi 关联 \(activeTargetSSID) 失败（code=\(error)）"))
+        // Cool down 2s before rescanning so scooter AP hostapd & iOS wifid never collide with code=5.
+        if currentRound < maxRounds {
+            activeLog?("MobileWiFi 第 \(currentRound)/\(maxRounds) 轮关联返回 code=\(error)（车机热点可能刚开机热身中），2 秒后重新扫网重试…")
+            scheduleNextRound(attemptID: attemptID, delay: 2.0)
+            return
+        }
+
+        // Final fallback: if saved profile failed all rounds and user configured an explicit password, try once after cooldown.
+        if !triedPasswordFallback, let scannedRef = activeScannedRef, !activePassword.isEmpty {
+            triedPasswordFallback = true
+            activeLog?("MobileWiFi 第 \(currentRound)/\(maxRounds) 轮返回 code=\(error)，1.5 秒后附带 App 预设密码作最后尝试…")
+            retryWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.activeAttemptID == attemptID else { return }
+                self.associateWithPasswordCopy(attemptID: attemptID, baseRef: scannedRef)
+            }
+            retryWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+            return
+        }
+
+        finish(attemptID: attemptID, outcome: .failed("MobileWiFi 连续 \(maxRounds) 轮尝试关联 \(activeTargetSSID) 仍失败（code=\(error)）"))
     }
 
     private func finish(attemptID: UInt64, outcome: JoinOutcome) {
         guard activeAttemptID == attemptID else { return }
         activeTimeoutWork?.cancel()
         activeTimeoutWork = nil
+        retryWork?.cancel()
+        retryWork = nil
         let cb = activeCompletion
         activeCompletion = nil
         activeLog = nil
         activeScannedRef = nil
-        activeKnownRef = nil
         cb?(outcome)
     }
 
