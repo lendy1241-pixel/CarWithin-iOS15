@@ -61,7 +61,10 @@ enum Zeeho62Legacy {
             private var decodeError: Error?
             private var encoded: Result<H264EncodedFrame, Error>?
 
-            private let connection: TailingConnection
+            private let localAddress: String
+            private let targetAddress: String
+            private let phone: TailingPhoneInfo
+            private var connection: TailingConnection?
             private var decoder: TailingH264Decoder?
             private var encoder: H264Encoder?
             private var parameters = VideoParameterSets(codec: .h264)
@@ -92,8 +95,9 @@ enum Zeeho62Legacy {
             init(queue: DispatchQueue, localAddress: String, targetAddress: String, phone: TailingPhoneInfo, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
                  requestKeyframe: @escaping () -> Void) {
                 self.queue = queue
-                self.connection = TailingConnection(localIP: localAddress, targetIP: targetAddress,
-                    profile: .zeeho62, phone: phone, log: onLog)
+                self.localAddress = localAddress
+                self.targetAddress = targetAddress
+                self.phone = phone
                 self.onState = onState
                 self.onLog = onLog
                 self.requestKeyframe = requestKeyframe
@@ -102,76 +106,112 @@ enum Zeeho62Legacy {
             func start() {
                 report("正在连接极核仪表…")
                 DispatchQueue.global(qos: .userInitiated).async { [self] in
-                    do {
-                        try connection.start()
-                        guard active else { return }
-                        report("仪表已连接，等待 CarPlay 画面…")
-                        // Pre-warm H.264 encoder off the decode queue so cold-start VideoToolbox
-                        // initialization does not stall incoming CarPlay frame decoding.
-                        let dims = connection.outputDimensions
-                        if let prewarmed = try? H264Encoder(width: dims.width, height: dims.height,
-                                                            fps: ZeehoOutput.fps, bitrate: 2_500_000, output: { [weak self] result in
-                            guard let self else { return }
-                            self.lock.withLock { self.encoded = result }
-                        }) {
-                            queue.sync {
-                                if active, encoder == nil {
-                                    encoder = prewarmed
-                                    lastKeyframe = -.infinity
-                                } else {
-                                    prewarmed.invalidate()
-                                }
-                            }
+                    var reconnectAttempt = 0
+                    while active {
+                        let conn = TailingConnection(localIP: localAddress, targetIP: targetAddress,
+                            profile: .zeeho62, phone: phone, log: onLog)
+                        let installed = lock.withLock { () -> Bool in
+                            guard !cancelled else { return false }
+                            connection = conn
+                            return true
                         }
-                        var first = true
-                        var nextFrame = ProcessInfo.processInfo.systemUptime
-                        while active {
-                            try connection.checkHealth()
-                            let ready = queue.sync { latest != nil }
-                            if !ready { Thread.sleep(forTimeInterval: 0.05); continue }
-                            let remaining = nextFrame - ProcessInfo.processInfo.systemUptime
-                            if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }
-                            try connection.waitForH264Request()
-                            nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)
-                            guard active else { break }
-                            let result = queue.sync { () -> H264EncodedFrame? in
-                                guard active, let image = latest else { return nil }
-                                return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first)
-                            }
-                            guard let result else {
-                                // Preserve the pending pull request until an encodable frame is available.
-                                var recovered: H264EncodedFrame?
-                                for _ in 0..<20 where active && recovered == nil {
-                                    Thread.sleep(forTimeInterval: 0.05)
-                                    recovered = queue.sync {
-                                        guard let image = latest else { return nil }
-                                        return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true)
+                        guard installed else { conn.close(); break }
+                        do {
+                            try conn.start()
+                            guard active else { conn.close(); break }
+                            report("仪表已连接，等待 CarPlay 画面…")
+                            // Pre-warm H.264 encoder off the decode queue so cold-start VideoToolbox
+                            // initialization does not stall incoming CarPlay frame decoding.
+                            let dims = conn.outputDimensions
+                            if let prewarmed = try? H264Encoder(width: dims.width, height: dims.height,
+                                                                fps: ZeehoOutput.fps, bitrate: 2_500_000, output: { [weak self] result in
+                                guard let self else { return }
+                                self.lock.withLock { self.encoded = result }
+                            }) {
+                                queue.sync {
+                                    if active, encoder == nil {
+                                        encoder = prewarmed
+                                        lastKeyframe = -.infinity
+                                    } else {
+                                        prewarmed.invalidate()
                                     }
                                 }
-                                guard let recovered else { throw TailingError.timeout("等待 H.264 编码画面") }
-                                try connection.sendH264(recovered.data)
-                                first = false
-                                report("正在投屏 · \(connection.outputDimensions.width)×\(connection.outputDimensions.height) · H.264")
-                                continue
                             }
-                            try connection.sendH264(result.data)
-                            first = false
-                            report("正在投屏 · \(connection.outputDimensions.width)×\(connection.outputDimensions.height) · H.264")
+                            var first = true
+                            var nextFrame = ProcessInfo.processInfo.systemUptime
+                            while active {
+                                try conn.checkHealth()
+                                let ready = queue.sync { latest != nil }
+                                if !ready { Thread.sleep(forTimeInterval: 0.05); continue }
+                                let remaining = nextFrame - ProcessInfo.processInfo.systemUptime
+                                if remaining > 0 { Thread.sleep(forTimeInterval: min(remaining, 0.04)); continue }
+                                try conn.waitForH264Request()
+                                nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(ZeehoOutput.fps)
+                                guard active else { break }
+                                let result = queue.sync { () -> H264EncodedFrame? in
+                                    guard active, let image = latest else { return nil }
+                                    return encode(image, dims: dims, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: first)
+                                }
+                                guard let result else {
+                                    // Preserve the pending pull request until an encodable frame is available.
+                                    var recovered: H264EncodedFrame?
+                                    for _ in 0..<20 where active && recovered == nil {
+                                        Thread.sleep(forTimeInterval: 0.05)
+                                        recovered = queue.sync {
+                                            guard let image = latest else { return nil }
+                                            return encode(image, dims: dims, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: true)
+                                        }
+                                    }
+                                    guard let recovered else { throw TailingError.timeout("等待 H.264 编码画面") }
+                                    try conn.sendH264(recovered.data)
+                                    first = false
+                                    reconnectAttempt = 0
+                                    report("正在投屏 · \(dims.width)×\(dims.height) · H.264")
+                                    continue
+                                }
+                                try conn.sendH264(result.data)
+                                first = false
+                                reconnectAttempt = 0
+                                report("正在投屏 · \(dims.width)×\(dims.height) · H.264")
+                            }
+                        } catch {
+                            if active {
+                                reconnectAttempt += 1
+                                let delay = min(Double(reconnectAttempt) * 2.0, 6.0)
+                                onLog("极核连接中断（\(error.localizedDescription)），\(Int(delay)) 秒后自动重连（第 \(reconnectAttempt) 次）…")
+                                report("极核断线，正在自动重连（第 \(reconnectAttempt) 次）…")
+                            }
                         }
-                    } catch {
-                        if active {
-                            onLog("极核输出失败：\(error.localizedDescription)")
-                            report("极核连接失败：\(error.localizedDescription)")
+                        lock.withLock { if connection === conn { connection = nil } }
+                        conn.close()
+                        if !active { break }
+                        queue.sync {
+                            encoder?.invalidate()
+                            encoder = nil
+                            lastKeyframe = -.infinity
+                            needsEncoderKeyframe = true
+                        }
+                        let delay = min(Double(reconnectAttempt) * 2.0, 6.0)
+                        let steps = max(1, Int((delay / 0.2).rounded()))
+                        for _ in 0..<steps where active {
+                            Thread.sleep(forTimeInterval: 0.2)
                         }
                     }
-                    connection.close()
                     queue.async { [self] in close() }
                 }
             }
 
             private var active: Bool { lock.withLock { !cancelled } }
 
-            func cancel() { lock.withLock { cancelled = true }; connection.close() }
+            func cancel() {
+                let current = lock.withLock { () -> TailingConnection? in
+                    cancelled = true
+                    let conn = connection
+                    connection = nil
+                    return conn
+                }
+                current?.close()
+            }
 
             func append(_ data: Data, keyframe: Bool) {
                 let hasParameterSet = (try? AnnexB.units(in: data))?.contains { VideoCodec.h264.parameterSet($0) != nil } ?? false
@@ -269,11 +309,11 @@ enum Zeeho62Legacy {
                 }
             }
 
-            private func encode(_ image: CVPixelBuffer, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {
+            private func encode(_ image: CVPixelBuffer, dims: Zeeho62MediaSize, at now: Double, forceKeyframe: Bool) -> H264EncodedFrame? {
                 do {
                     if encoder == nil {
                         guard now - lastCodecFailure >= 0.5 else { return nil }
-                        encoder = try H264Encoder(width: connection.outputDimensions.width, height: connection.outputDimensions.height,
+                        encoder = try H264Encoder(width: dims.width, height: dims.height,
                                                   fps: ZeehoOutput.fps, bitrate: 2_500_000) { [weak self] result in
                             guard let self else { return }
                             self.lock.withLock { self.encoded = result }
@@ -281,7 +321,7 @@ enum Zeeho62Legacy {
                         lastKeyframe = -.infinity
                     }
                     guard let encoder else { return nil }
-                    try encoder.encode(try fittedImage(image), presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
+                    try encoder.encode(try fittedImage(image, dims: dims), presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
                                        forceKeyframe: forceKeyframe || needsEncoderKeyframe || lastKeyframe == -.infinity)
                     encoder.complete()
                     let result = lock.withLock {
@@ -306,8 +346,8 @@ enum Zeeho62Legacy {
                 }
             }
 
-            private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
-                let width = connection.outputDimensions.width, height = connection.outputDimensions.height
+            private func fittedImage(_ image: CVPixelBuffer, dims: Zeeho62MediaSize) throws -> CVPixelBuffer {
+                let width = dims.width, height = dims.height
                 if bmsOverlay == nil, CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
                 var buffer: CVPixelBuffer?
                 let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
@@ -349,8 +389,13 @@ enum Zeeho62Legacy {
             }
 
             func close() {
-                lock.withLock { acceptingFrames = false }
-                connection.close()
+                let current = lock.withLock { () -> TailingConnection? in
+                    acceptingFrames = false
+                    let conn = connection
+                    connection = nil
+                    return conn
+                }
+                current?.close()
                 decoder?.invalidate()
                 decoder = nil
                 encoder?.invalidate()

@@ -90,6 +90,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var controlConnectRetries = 0
     private var controlRetryTask: DispatchWorkItem?
     private var controlRetryGeneration = UUID()
+    private var pendingControlRetry = false
     private let aspectRatioControl = ChoiceMenu(items: [CWL("预设比例")] + ReceiverConfiguration.aspectRatios.map(\.title))
     private let resolutionControl = ChoiceMenu(items: ReceiverConfiguration.resolutions.map { "\($0.label)（\($0.width)×\($0.height)）" })
     private let frameRateControl = ChoiceMenu(items: [CWL("自动"), "30 FPS", "60 FPS"])
@@ -1833,6 +1834,26 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     private func refreshNetworkAddresses() {
         refreshBrowserAddressLabels()
+        if ReceiverConfiguration.wifiIPv4Address() == nil {
+            instrumentAutoStartSuppressed = nil
+        } else if instrumentAutoStartSwitch.isOn, !running, !waitingForNetwork {
+            probeInstrumentAutoStart()
+        }
+    }
+
+    func handleExternalCommand(_ command: String) {
+        switch command.lowercased() {
+        case "start":
+            guard !running, !waitingForNetwork, identity != nil else { return }
+            log("收到快捷指令命令：carwithin://start，正在自动启动…")
+            toggleReceiver()
+        case "stop":
+            guard running || waitingForNetwork else { return }
+            log("收到快捷指令命令：carwithin://stop，正在停止…")
+            stop()
+        default:
+            break
+        }
     }
 
     private func waitForLocalNetwork(waitingForVehicle: Bool) {
@@ -1898,9 +1919,19 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let attempt = self.controlConnectRetries
             self.log("4.5 秒未收到 CarPlay 控制连接（刚连上无网 Wi-Fi 系统可能还在探测），自动重建会话重试（第 \(attempt)/4 次）…")
             self.stop(keepVehicleNavigation: true)
+            self.pendingControlRetry = true
+            self.waitingForNetwork = true
+            self.modeControl.isEnabled = false
+            self.setEditing(false)
+            self.startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
+            self.startButton.configuration?.image = UIImage(systemName: "stop.fill")
             self.statusLabel.text = "正在等待 Wi-Fi 就绪并自动重连 CarPlay（\(attempt)/4）…"
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                guard let self, self.controlRetryGeneration == retryGen, !self.running, !self.waitingForNetwork else { return }
+                guard let self, self.controlRetryGeneration == retryGen, self.pendingControlRetry, !self.running else { return }
+                self.pendingControlRetry = false
+                self.waitingForNetwork = false
+                self.modeControl.isEnabled = true
+                self.setEditing(true)
                 if UIApplication.shared.applicationState != .active {
                     self.waitForLocalNetwork(waitingForVehicle: false)
                     return
@@ -1949,6 +1980,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             controlConnectRetries = 0
             controlRetryGeneration = UUID()
         }
+        pendingControlRetry = false
         controlRetryTask?.cancel()
         controlRetryTask = nil
         pendingDeferredOutputConfig = nil
@@ -2009,11 +2041,20 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHintTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: task)
     }
-    private func instrumentAutoStartEndpoint() -> (local: String, target: String, key: String)? {
-        guard outputMode.cfmoto, let local = ReceiverConfiguration.wifiIPv4Address() else { return nil }
-        let typed = cfmotoAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard let target = typed.isEmpty ? PxcConnection.gateway(for: local) : typed else { return nil }
-        return (local, target, "\(outputMode.rawValue):\(local):\(target)")
+    private func instrumentAutoStartEndpoint() -> (local: String, target: String, key: String, isZeeho: Bool)? {
+        guard let local = ReceiverConfiguration.wifiIPv4Address() else { return nil }
+        if outputMode.cfmoto {
+            let typed = cfmotoAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let target = typed.isEmpty ? PxcConnection.gateway(for: local) : typed else { return nil }
+            return (local, target, "\(outputMode.rawValue):\(local):\(target)", false)
+        }
+        if outputMode.zeehoProfile != nil {
+            let typed = usesAutomaticZeehoAddress ? "" : (activeZeehoAddressField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            let saved = UserDefaults.standard.string(forKey: TailingDiscovery.savedAddressKey)
+            guard let target = (!typed.isEmpty ? typed : nil) ?? PxcConnection.gateway(for: local) ?? saved else { return nil }
+            return (local, target, "\(outputMode.rawValue):\(local):\(target)", true)
+        }
+        return nil
     }
     @objc private func instrumentAutoStartChanged() {
         UserDefaults.standard.set(instrumentAutoStartSwitch.isOn, forKey: "experimentalInstrumentAutoStart")
@@ -2026,6 +2067,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             instrumentAutoStartTimer?.invalidate(); instrumentAutoStartTimer = nil
             return
         }
+        probeInstrumentAutoStart()
         guard instrumentAutoStartTimer == nil else { return }
         instrumentAutoStartTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             self?.probeInstrumentAutoStart()
@@ -2036,7 +2078,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
               modeControl.selectedSegmentIndex == 1, identity != nil,
               UIApplication.shared.applicationState == .active, presentedViewController == nil,
               let endpoint = instrumentAutoStartEndpoint(), endpoint.key != instrumentAutoStartSuppressed else { return }
-        // Validate all normal start requirements before sending an experimental discovery request.
+        // Validate all normal start requirements before sending a discovery probe.
         if needsNetworkDetails {
             guard !(ssidField.text ?? "").isEmpty, openNetworkSwitch.isOn || !(passwordField.text ?? "").isEmpty else { return }
         }
@@ -2044,7 +2086,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         instrumentAutoStartProbing = true
         let generation = instrumentAutoStartGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let verified = PxcAutoStartProbe.verify(localIP: endpoint.local, targetIP: endpoint.target)
+            let verified = endpoint.isZeeho
+                ? PxcAutoStartProbe.verifyZeehoPort(localIP: endpoint.local, targetIP: endpoint.target)
+                : PxcAutoStartProbe.verify(localIP: endpoint.local, targetIP: endpoint.target)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.instrumentAutoStartProbing = false
@@ -2054,7 +2098,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                       UIApplication.shared.applicationState == .active, self.presentedViewController == nil,
                       self.instrumentAutoStartEndpoint()?.key == endpoint.key else { return }
                 self.instrumentAutoStartSuppressed = endpoint.key
-                self.log("实验自动启动：已核对春风 PXC 探测应答，启动本机 CarPlay")
+                self.log(endpoint.isZeeho
+                    ? "自动投屏：检测到极核仪表在线（\(endpoint.target):10930），自动启动本机 CarPlay"
+                    : "实验自动启动：已核对春风 PXC 探测应答，启动本机 CarPlay")
                 self.toggleReceiver()
             }
         }
@@ -2145,6 +2191,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     @objc private func becameActive() {
         if identity == nil && AccessoryIdentityStore.hasStagingFiles { loadIdentity() }
         refreshNetworkAddresses()
+        ensureInstrumentAutoStartTimer()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
         }
@@ -3175,6 +3222,8 @@ extension ReceiverViewController {
                 }
                 var rows: [SettingsRow] = []
                 rows.append(.control("自动查找仪表 IP", icon: ("network", .systemBlue), outputMode == .zeehoSEPlus ? zeehoSEPlusAutomaticSwitch : zeeho62AutomaticSwitch))
+                rows.append(.control("检测到仪表自动投屏", icon: ("bolt.fill", .systemGreen), instrumentAutoStartSwitch))
+                rows.append(.info("快捷指令 URL", "carwithin://start（或 carwithin://stop）"))
                 if outputMode == .zeehoAE4i {
                     rows.append(.info(CWL("画面规格"), CWL("跟随仪表上报尺寸 · 最高 2048×968 · H.264")))
                     rows.append(.control(CWL("仪表目标帧率"), icon: ("gauge.with.dots.needle.67percent", .systemGreen), zeehoAE4iFrameRateControl))
