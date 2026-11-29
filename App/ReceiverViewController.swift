@@ -1656,6 +1656,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         tryNext(0)
     }
+
+    private func savedLocalIP(for ssid: String) -> String? {
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let saved = UserDefaults.standard.string(forKey: "lastLocalIP:\(trimmed)"), !saved.isEmpty {
+            return saved
+        }
+        return outputMode.usesInstrumentWiFi ? "192.168.0.51" : "192.168.1.2"
+    }
+
+    private func rememberLocalIP(_ address: String, for ssid: String) {
+        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !address.isEmpty else { return }
+        UserDefaults.standard.set(address, forKey: "lastLocalIP:\(trimmed)")
+    }
     private func saveIdentityImportResult(_ result: String) {
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let value = "\(ISO8601DateFormatter().string(from: Date()))\n\(result)\n"
@@ -1731,11 +1746,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         if modeControl.selectedSegmentIndex == 1 {
             guard let identity else { return }
-            guard let address = localCarPlayAddress else {
-                log("当前未连 Wi-Fi，直达系统「无线局域网」触发快速扫网；连上后点左上角返回即可自动启动 CarPlay。")
+            let currentSSID = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let realAddress = localCarPlayAddress
+            let isOfflineBootstrap = (realAddress == nil)
+            guard let address = realAddress ?? savedLocalIP(for: currentSSID) else {
+                log("当前未连 Wi-Fi 且未填写 Wi-Fi 预设，直达系统「无线局域网」触发快速扫网…")
                 waitForLocalNetwork(waitingForVehicle: false)
                 openSystemWiFiSettings()
                 return
+            }
+            if let realAddress {
+                rememberLocalIP(realAddress, for: currentSSID)
             }
             let needsLegacyAudioForVideo = !ProcessInfo.processInfo.isOperatingSystemAtLeast(
                 OperatingSystemVersion(majorVersion: 17, minorVersion: 0, patchVersion: 0))
@@ -1750,7 +1771,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if !restartingAutomatically { autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil }
             configureDisplay(&config)
             do {
-                try config.validate(requiresWiFiCredentials: requiresWiFiCredentials)
+                try config.validate(requiresLocalAddress: !isOfflineBootstrap, requiresWiFiCredentials: requiresWiFiCredentials)
             } catch {
                 log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))
                 revealSettings(); statusLabel.text = error.localizedDescription; return
@@ -1769,7 +1790,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             antBMS.setReceiving(true)
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
-            statusLabel.text = CWL("正在启动本机 CarPlay…")
+            statusLabel.text = isOfflineBootstrap
+                ? "正在免弹窗静默连接 \(currentSSID)（信道 \(channel)）…"
+                : CWL("正在启动本机 CarPlay…")
             UIApplication.shared.isIdleTimerDisabled = true
             let startupID = UUID()
             localStartupID = startupID
@@ -1779,17 +1802,21 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.controlBrowser.start()
                 self.sameDevice.start(configuration: live, identity: identity)
             }
-            let deferZeehoUntilControl = (outputMode.zeehoProfile != nil)
-            if deferZeehoUntilControl {
+            let deferOutputs = isOfflineBootstrap || (outputMode.zeehoProfile != nil)
+            if deferOutputs {
                 pendingDeferredOutputConfig = config
-                updateZeehoStatus("等待 CarPlay 握手就绪…")
+                if outputMode.zeehoProfile != nil { updateZeehoStatus("等待 CarPlay 握手就绪…") }
             } else {
                 pendingDeferredOutputConfig = nil
                 prepareExternalOutput(configuration: config)
             }
-            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer, startOutputs: !deferZeehoUntilControl)
-            scheduleControlConnectRetry(startupID: startupID)
-            watchStartupAddress(address)
+            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer, startOutputs: !deferOutputs)
+            if isOfflineBootstrap {
+                driveOfflineSilentJoin(bootstrapConfig: config)
+            } else {
+                scheduleControlConnectRetry(startupID: startupID)
+                watchStartupAddress(address)
+            }
             return
         }
         guard let identity else { return }
@@ -1896,13 +1923,72 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
+    private func driveOfflineSilentJoin(bootstrapConfig: ReceiverConfiguration) {
+        let ssid = bootstrapConfig.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ch = bootstrapConfig.wifiChannel
+        log("当前未连 Wi-Fi，优先通过原生 CarPlay（0x4301 · 信道 \(ch)）免弹窗静默拉起 \(ssid)（预置 IP \(bootstrapConfig.address)）…")
+        networkStartupTask?.cancel()
+        networkStartupTask = Task { [weak self] in
+            guard let self else { return }
+            var candidate: String?
+            var stableSamples = 0
+            // 8 seconds (32 * 250ms): covers 0x4301 initial send (0s) + retries at 3s and 6s.
+            for _ in 0..<32 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, self.running else { return }
+                self.refreshNetworkAddresses()
+                if let ip = self.localCarPlayAddress {
+                    if ip == candidate { stableSamples += 1 }
+                    else { candidate = ip; stableSamples = 1 }
+                    if stableSamples >= 4 {
+                        self.rememberLocalIP(ip, for: ssid)
+                        if ip == bootstrapConfig.address {
+                            self.log("原生 CarPlay（信道 \(ch)）已免弹窗连上 \(ssid)（\(ip)）！")
+                            for _ in 0..<14 {
+                                if self.sameDevice.controlConnected || self.displayedVideo {
+                                    if var deferred = self.pendingDeferredOutputConfig {
+                                        self.pendingDeferredOutputConfig = nil
+                                        deferred.address = ip
+                                        self.prepareExternalOutput(configuration: deferred)
+                                        self.receiver.startInstrumentOutputs(configuration: deferred)
+                                    }
+                                    self.watchStartupAddress(ip)
+                                    return
+                                }
+                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                guard !Task.isCancelled, self.running else { return }
+                            }
+                            self.log("Wi-Fi（\(ip)）已就绪，正在用新会话快速完成 CarPlay 握手…")
+                        } else {
+                            self.log("原生 CarPlay 已免弹窗连上 \(ssid)，获取到地址 \(ip)，立即切换新地址启动投屏…")
+                        }
+                        self.stop(keepVehicleNavigation: true)
+                        self.restartingAutomatically = true
+                        self.toggleReceiver()
+                        self.restartingAutomatically = false
+                        return
+                    }
+                } else {
+                    candidate = nil
+                    stableSamples = 0
+                }
+            }
+            guard !Task.isCancelled, self.running else { return }
+            self.log("原生 0x4301（信道 \(ch)）8 秒内未拉起 \(ssid)，自动直达系统「无线局域网」快速连网（连上返回即自动投屏）…")
+            self.stop(keepVehicleNavigation: true)
+            self.waitForLocalNetwork(waitingForVehicle: false)
+            self.openSystemWiFiSettings()
+        }
+    }
+
     private func handleControlConnected() {
         controlRetryTask?.cancel()
         controlRetryTask = nil
         controlConnectRetries = 0
         sameDevice.didConnectControl()
-        if running, let deferred = pendingDeferredOutputConfig {
+        if running, var deferred = pendingDeferredOutputConfig, let realIP = localCarPlayAddress {
             pendingDeferredOutputConfig = nil
+            deferred.address = realIP
             prepareExternalOutput(configuration: deferred)
             receiver.startInstrumentOutputs(configuration: deferred)
         }
