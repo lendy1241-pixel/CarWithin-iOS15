@@ -1656,21 +1656,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         tryNext(0)
     }
-
-    private func savedLocalIP(for ssid: String) -> String? {
-        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let saved = UserDefaults.standard.string(forKey: "lastLocalIP:\(trimmed)"), !saved.isEmpty {
-            return saved
-        }
-        return outputMode.usesInstrumentWiFi ? "192.168.0.51" : "192.168.1.2"
-    }
-
-    private func rememberLocalIP(_ address: String, for ssid: String) {
-        let trimmed = ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !address.isEmpty else { return }
-        UserDefaults.standard.set(address, forKey: "lastLocalIP:\(trimmed)")
-    }
     private func saveIdentityImportResult(_ result: String) {
         guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let value = "\(ISO8601DateFormatter().string(from: Date()))\n\(result)\n"
@@ -1748,16 +1733,23 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let identity else { return }
             let currentSSID = (ssidField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let realAddress = localCarPlayAddress
-            let isOfflineBootstrap = (realAddress == nil)
-            guard let address = realAddress ?? savedLocalIP(for: currentSSID) else {
-                log("当前未连 Wi-Fi 且未填写 Wi-Fi 预设，直达系统「无线局域网」触发快速扫网…")
-                waitForLocalNetwork(waitingForVehicle: false)
-                openSystemWiFiSettings()
+            let activeMobileSSID = MobileWiFiJoiner.shared.currentSSID()
+            let onDifferentWiFi = outputMode.usesInstrumentWiFi && !currentSSID.isEmpty
+                && activeMobileSSID != nil && activeMobileSSID != currentSSID
+            if realAddress == nil || onDifferentWiFi {
+                if !currentSSID.isEmpty {
+                    if let activeMobileSSID, onDifferentWiFi {
+                        log("当前连在「\(activeMobileSSID)」，与仪表预设「\(currentSSID)」不同，尝试通过 MobileWiFi 直接切换…")
+                    }
+                    joinWiFiViaMobileWiFiAndStart(ssid: currentSSID, password: password, switchingFromSSID: onDifferentWiFi ? activeMobileSSID : nil)
+                } else {
+                    log("当前未连 Wi-Fi 且未填写 Wi-Fi 预设，直达系统「无线局域网」触发快速扫网…")
+                    waitForLocalNetwork(waitingForVehicle: false)
+                    openSystemWiFiSettings()
+                }
                 return
             }
-            if let realAddress {
-                rememberLocalIP(realAddress, for: currentSSID)
-            }
+            guard let address = realAddress else { return }
             let needsLegacyAudioForVideo = !ProcessInfo.processInfo.isOperatingSystemAtLeast(
                 OperatingSystemVersion(majorVersion: 17, minorVersion: 0, patchVersion: 0))
             let effectiveAudioEnabled = soundOutput != .phone || needsLegacyAudioForVideo
@@ -1771,7 +1763,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if !restartingAutomatically { autoRestarts = 0; lightLevel = 0; reportedScreen = nil; primaryViewer = nil }
             configureDisplay(&config)
             do {
-                try config.validate(requiresLocalAddress: !isOfflineBootstrap, requiresWiFiCredentials: requiresWiFiCredentials)
+                try config.validate(requiresWiFiCredentials: requiresWiFiCredentials)
             } catch {
                 log(CWL("无法启动本机 CarPlay：{1}", [String(describing: error.localizedDescription)]))
                 revealSettings(); statusLabel.text = error.localizedDescription; return
@@ -1790,9 +1782,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             antBMS.setReceiving(true)
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
-            statusLabel.text = isOfflineBootstrap
-                ? "正在免弹窗静默连接 \(currentSSID)（信道 \(channel)）…"
-                : CWL("正在启动本机 CarPlay…")
+            statusLabel.text = CWL("正在启动本机 CarPlay…")
             UIApplication.shared.isIdleTimerDisabled = true
             let startupID = UUID()
             localStartupID = startupID
@@ -1802,21 +1792,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.controlBrowser.start()
                 self.sameDevice.start(configuration: live, identity: identity)
             }
-            let deferOutputs = isOfflineBootstrap || (outputMode.zeehoProfile != nil)
-            if deferOutputs {
+            let deferZeehoUntilControl = (outputMode.zeehoProfile != nil)
+            if deferZeehoUntilControl {
                 pendingDeferredOutputConfig = config
-                if outputMode.zeehoProfile != nil { updateZeehoStatus("等待 CarPlay 握手就绪…") }
+                updateZeehoStatus("等待 CarPlay 握手就绪…")
             } else {
                 pendingDeferredOutputConfig = nil
                 prepareExternalOutput(configuration: config)
             }
-            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer, startOutputs: !deferOutputs)
-            if isOfflineBootstrap {
-                driveOfflineSilentJoin(bootstrapConfig: config)
-            } else {
-                scheduleControlConnectRetry(startupID: startupID)
-                watchStartupAddress(address)
-            }
+            receiver.start(configuration: config, identity: identity, preferredViewer: primaryViewer, startOutputs: !deferZeehoUntilControl)
+            scheduleControlConnectRetry(startupID: startupID)
+            watchStartupAddress(address)
             return
         }
         guard let identity else { return }
@@ -1923,59 +1909,72 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
     }
 
-    private func driveOfflineSilentJoin(bootstrapConfig: ReceiverConfiguration) {
-        let ssid = bootstrapConfig.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ch = bootstrapConfig.wifiChannel
-        log("当前未连 Wi-Fi，优先通过原生 CarPlay（0x4301 · 信道 \(ch)）免弹窗静默拉起 \(ssid)（预置 IP \(bootstrapConfig.address)）…")
+    private func joinWiFiViaMobileWiFiAndStart(ssid: String, password: String, switchingFromSSID: String?) {
+        waitingForNetwork = true
+        modeControl.isEnabled = false
+        setEditing(false)
+        startButton.setTitle(CWL("取消连接"), for: .normal)
+        statusLabel.text = "正在应用内静默直连 \(ssid)…"
+        networkStartupTask?.cancel()
+        networkStartupTask = nil
+
+        MobileWiFiJoiner.shared.join(ssid: ssid, password: password, log: { [weak self] line in
+            self?.log(line)
+        }, completion: { [weak self] outcome in
+            guard let self, self.waitingForNetwork else { return }
+            switch outcome {
+            case .associated:
+                self.statusLabel.text = "已连上 \(ssid)，正在等待局域网地址就绪…"
+                self.waitForMobileWiFiAddress(targetSSID: ssid, switchingFromSSID: switchingFromSSID)
+            case .unavailable(let reason), .failed(let reason):
+                self.log("\(reason)；自动回退直达系统「无线局域网」（连上返回即自动投屏）…")
+                self.waitForLocalNetwork(waitingForVehicle: false)
+                self.openSystemWiFiSettings()
+            }
+        })
+    }
+
+    private func waitForMobileWiFiAddress(targetSSID: String, switchingFromSSID: String?) {
         networkStartupTask?.cancel()
         networkStartupTask = Task { [weak self] in
-            guard let self else { return }
             var candidate: String?
             var stableSamples = 0
-            // 8 seconds (32 * 250ms): covers 0x4301 initial send (0s) + retries at 3s and 6s.
-            for _ in 0..<32 {
+            // Wait up to 6 seconds (24 * 250ms) for en0 IPv4 to settle on targetSSID.
+            for _ in 0..<24 {
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled, self.running else { return }
-                self.refreshNetworkAddresses()
-                if let ip = self.localCarPlayAddress {
-                    if ip == candidate { stableSamples += 1 }
-                    else { candidate = ip; stableSamples = 1 }
-                    if stableSamples >= 4 {
-                        self.rememberLocalIP(ip, for: ssid)
-                        if ip == bootstrapConfig.address {
-                            self.log("原生 CarPlay（信道 \(ch)）已免弹窗连上 \(ssid)（\(ip)）！")
-                            for _ in 0..<14 {
-                                if self.sameDevice.controlConnected || self.displayedVideo {
-                                    if var deferred = self.pendingDeferredOutputConfig {
-                                        self.pendingDeferredOutputConfig = nil
-                                        deferred.address = ip
-                                        self.prepareExternalOutput(configuration: deferred)
-                                        self.receiver.startInstrumentOutputs(configuration: deferred)
-                                    }
-                                    self.watchStartupAddress(ip)
-                                    return
-                                }
-                                try? await Task.sleep(nanoseconds: 250_000_000)
-                                guard !Task.isCancelled, self.running else { return }
-                            }
-                            self.log("Wi-Fi（\(ip)）已就绪，正在用新会话快速完成 CarPlay 握手…")
-                        } else {
-                            self.log("原生 CarPlay 已免弹窗连上 \(ssid)，获取到地址 \(ip)，立即切换新地址启动投屏…")
-                        }
-                        self.stop(keepVehicleNavigation: true)
-                        self.restartingAutomatically = true
-                        self.toggleReceiver()
-                        self.restartingAutomatically = false
-                        return
-                    }
+                guard !Task.isCancelled, let self, self.waitingForNetwork else { return }
+                let activeSSID = MobileWiFiJoiner.shared.currentSSID()
+                if let switchingFromSSID, activeSSID == switchingFromSSID {
+                    candidate = nil
+                    stableSamples = 0
+                    continue
+                }
+                if let activeSSID, activeSSID != targetSSID {
+                    candidate = nil
+                    stableSamples = 0
+                    continue
+                }
+                let address = self.localCarPlayAddress
+                if let address {
+                    if address == candidate { stableSamples += 1 }
+                    else { candidate = address; stableSamples = 1 }
                 } else {
                     candidate = nil
                     stableSamples = 0
                 }
+                if let address, stableSamples >= 4 {
+                    self.log("MobileWiFi 已静默连上 \(targetSSID)（\(address)），立即自动启动本机 CarPlay…")
+                    self.waitingForNetwork = false
+                    self.modeControl.isEnabled = true
+                    self.setEditing(true)
+                    self.restartingAutomatically = self.networkRestartCount > 0
+                    self.toggleReceiver()
+                    self.restartingAutomatically = false
+                    return
+                }
             }
-            guard !Task.isCancelled, self.running else { return }
-            self.log("原生 0x4301（信道 \(ch)）8 秒内未拉起 \(ssid)，自动直达系统「无线局域网」快速连网（连上返回即自动投屏）…")
-            self.stop(keepVehicleNavigation: true)
+            guard !Task.isCancelled, let self, self.waitingForNetwork else { return }
+            self.log("MobileWiFi 已关联 \(targetSSID)，但 6 秒内未获取到局域网地址，直达系统「无线局域网」检查…")
             self.waitForLocalNetwork(waitingForVehicle: false)
             self.openSystemWiFiSettings()
         }
@@ -2071,6 +2070,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         controlRetryTask = nil
         pendingDeferredOutputConfig = nil
         localStartupID = nil
+        MobileWiFiJoiner.shared.cancel()
         networkStartupTask?.cancel()
         networkStartupTask = nil
         waitingForNetwork = false
